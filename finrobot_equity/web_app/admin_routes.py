@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from typing import Optional
 from .database.connection import SessionLocal
 from .database import crud
+from .auth import is_admin
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
@@ -18,9 +19,7 @@ def get_db():
 
 
 def require_admin(request: Request):
-    """Simple admin check - in production, use proper role-based auth"""
-    # For now, just check if user is logged in
-    # You can add admin role check here later
+    """Require an authenticated administrator configured via FINROBOT_ADMIN_EMAILS."""
     session_id = request.cookies.get("session_id")
     if not session_id:
         raise HTTPException(status_code=401, detail="Not authenticated")
@@ -35,9 +34,8 @@ def require_admin(request: Request):
         if not user:
             raise HTTPException(status_code=401, detail="User not found")
         
-        # Add admin check here if needed
-        # if user.email not in ADMIN_EMAILS:
-        #     raise HTTPException(status_code=403, detail="Admin access required")
+        if not is_admin(user):
+            raise HTTPException(status_code=403, detail="Admin access required")
         
         return user
     finally:

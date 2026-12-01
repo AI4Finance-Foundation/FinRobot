@@ -83,7 +83,7 @@ def main():
     # Load configuration and API keys
     openai_base_url = None
     adanos_api_key = os.getenv("ADANOS_API_KEY")
-    adanos_base_url = os.getenv("ADANOS_BASE_URL", "https://api.adanos.org")
+    adanos_base_url = os.getenv("ADANOS_BASE_URL", "https://api.adanos.com")
     try:
         config = load_config(args.config_file)
         fmp_api_key = get_api_key(config, section="API_KEYS", key="fmp_api_key")

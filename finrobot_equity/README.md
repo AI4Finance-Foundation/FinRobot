@@ -53,7 +53,7 @@ adanos_api_key = YOUR_ADANOS_API_KEY    # optional — enables Retail Sentiment 
 
 `config.ini` is gitignored; `config.ini.example` is the file under version control.
 
-With `adanos_api_key` set, the pipeline adds an optional **Retail Sentiment Insights** layer on top of the news workflow — structured snapshots of public retail activity across Reddit, X.com, and Polymarket.
+With `adanos_api_key` set, the pipeline adds an optional **Retail Sentiment Insights** layer on top of the news workflow — structured snapshots of public retail activity across Reddit, X.com, financial news, and Polymarket.
 
 ### 2. Run the web app
 
@@ -233,7 +233,7 @@ Run from this directory, or from the repo root as `./finrobot_equity/deploy.sh �
 |:---|:---|:---|
 | [Financial Modeling Prep](https://financialmodelingprep.com/developer) | Yes | Financial data, market metrics, peer comparison |
 | [OpenAI](https://platform.openai.com/) | Yes | Narrative generation for report sections |
-| Adanos Finance API | No | Retail sentiment across Reddit, X.com, Polymarket |
+| Adanos Finance API | No | Retail sentiment across Reddit, X.com, financial news, Polymarket |
 
 ### Tests
 

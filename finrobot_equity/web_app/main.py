@@ -51,7 +51,7 @@ from .database.connection import init_db, SessionLocal
 from .database import crud
 from .database.models import ReportRequest
 from .auth import (
-    get_current_user, require_auth, create_user_session, delete_user_session,
+    get_current_user, require_auth, is_admin, create_user_session, delete_user_session,
     authenticate_user, register_user, get_or_create_github_user, 
     change_user_password, init_default_admin
 )
@@ -576,7 +576,13 @@ async def run_analysis(req: AnalysisRequest, request: Request, background_tasks:
         raise HTTPException(status_code=401, detail="Not authenticated")
     
     task_id = str(uuid.uuid4())
-    tasks[task_id] = {"status": "pending", "logs": [], "result": None, "user": user["email"]}
+    tasks[task_id] = {
+        "status": "pending",
+        "logs": [],
+        "result": None,
+        "user": user["email"],
+        "user_id": user["id"],
+    }
     
     # 初始化日志文件
     write_log_to_file(task_id, f"Task created by user: {user['email']}")
@@ -605,11 +611,41 @@ async def run_analysis(req: AnalysisRequest, request: Request, background_tasks:
     background_tasks.add_task(execute_analysis_pipeline, task_id, req)
     return {"task_id": task_id}
 
+def require_task_access(task_id: str, user: Dict) -> None:
+    """Validate task_id format and verify that the caller owns the task or is an admin."""
+    try:
+        uuid.UUID(task_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    if is_admin(user):
+        return
+
+    db = SessionLocal()
+    try:
+        report = db.query(ReportRequest).filter(
+            ReportRequest.task_id == task_id
+        ).first()
+    finally:
+        db.close()
+
+    if report is not None:
+        if report.user_id != user["id"]:
+            raise HTTPException(status_code=404, detail="Task not found")
+        return
+
+    task = tasks.get(task_id)
+    if task is None or task.get("user_id") != user["id"]:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+
 @app.get("/api/status/{task_id}")
 async def get_status(task_id: str, request: Request):
     user = get_current_user(request)
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
+
+    require_task_access(task_id, user)
     
     if task_id not in tasks:
         # 尝试从文件读取日志（用于服务器重启后的恢复）
@@ -632,6 +668,8 @@ async def get_task_logs(task_id: str, request: Request):
     user = get_current_user(request)
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
+
+    require_task_access(task_id, user)
     
     log_path = get_log_file_path(task_id)
     if not os.path.exists(log_path):
@@ -651,6 +689,8 @@ async def download_task_logs(task_id: str, request: Request):
     user = get_current_user(request)
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
+
+    require_task_access(task_id, user)
     
     log_path = get_log_file_path(task_id)
     if not os.path.exists(log_path):
@@ -670,10 +710,7 @@ async def list_all_logs(request: Request):
         raise HTTPException(status_code=401, detail="Not authenticated")
     
     # 只有管理员可以查看所有日志
-    # Admin emails can be configured via FINROBOT_ADMIN_EMAILS env var (comma-separated)
-    admin_emails = os.getenv("FINROBOT_ADMIN_EMAILS", "admin@finrobot.com").split(",")
-    admin_emails = [e.strip() for e in admin_emails]
-    if user.get("email") not in admin_emails:
+    if not is_admin(user):
         raise HTTPException(status_code=403, detail="Admin access required")
     
     log_files = []

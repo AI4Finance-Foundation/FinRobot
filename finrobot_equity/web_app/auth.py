@@ -38,6 +38,23 @@ def get_current_user(request: Request) -> Optional[Dict]:
         db.close()
 
 
+DEFAULT_ADMIN_EMAIL = "admin@finrobot.com"
+
+
+def get_admin_emails() -> list[str]:
+    """Return normalized admin email addresses from FINROBOT_ADMIN_EMAILS."""
+    raw = os.getenv("FINROBOT_ADMIN_EMAILS", DEFAULT_ADMIN_EMAIL)
+    return [email.strip().lower() for email in raw.split(",") if email.strip()]
+
+
+def is_admin(user) -> bool:
+    """Return True if the given user (dict or ORM object) is an administrator."""
+    if user is None:
+        return False
+    email = user.get("email") if isinstance(user, dict) else getattr(user, "email", None)
+    return bool(email) and email.strip().lower() in get_admin_emails()
+
+
 def require_auth(request: Request) -> Dict:
     """Require authentication, raise 401 if not authenticated"""
     user = get_current_user(request)

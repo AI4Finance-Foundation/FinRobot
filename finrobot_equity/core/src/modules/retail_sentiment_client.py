@@ -49,7 +49,7 @@ class RetailSentimentClient:
     def __init__(
         self,
         api_key: str,
-        base_url: str = "https://api.adanos.org",
+        base_url: str = "https://api.adanos.com",
         timeout: int = 10,
     ) -> None:
         self.api_key = api_key

@@ -25,5 +25,5 @@ openai_model = gpt-4.1
 adanos_api_key = YOUR_ADANOS_API_KEY
 
 # Adanos base URL (optional)
-# Default: https://api.adanos.org
-adanos_base_url = https://api.adanos.org
+# Default: https://api.adanos.com
+adanos_base_url = https://api.adanos.com

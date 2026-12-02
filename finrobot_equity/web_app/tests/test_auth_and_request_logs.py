@@ -1,5 +1,6 @@
 """Email normalization and request log redaction tests for FinRobot Equity web app."""
 import importlib
+import json
 import os
 import sys
 import tempfile
@@ -153,6 +154,87 @@ class TestEmailNormalization(_IsolatedWebAppTestCase):
         self.assertEqual(resp.status_code, 200, resp.text)
         resp = self.register(self.client(), "erin.legacy@finrobot-test.local", "OtherPass123!", "Other")
         self.assertEqual(resp.status_code, 400)
+
+
+class TestRequestLogRedaction(_IsolatedWebAppTestCase):
+    """Auth request bodies are not stored and secret fields are redacted."""
+    PASSWORD = "LogPass-7f3a9c!"
+    NEW_PASSWORD = "LogNewPass-2b8e1d!"
+
+    def request_logs(self):
+        from finrobot_equity.web_app.database.models import RequestLog
+
+        db = self.SessionLocal()
+        try:
+            return db.query(RequestLog).all()
+        finally:
+            db.close()
+
+    def test_auth_payloads_not_stored(self):
+        client = self.client()
+        resp = self.register(client, "frank@finrobot-test.local", self.PASSWORD, "Frank")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(self.login(client, "frank@finrobot-test.local", self.PASSWORD).status_code, 200)
+        resp = client.post(
+            "/api/auth/change-password",
+            json={"currentPassword": self.PASSWORD, "newPassword": self.NEW_PASSWORD},
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        # Failed login is logged as well
+        self.assertEqual(self.login(client, "frank@finrobot-test.local", self.PASSWORD).status_code, 401)
+
+        logs = self.request_logs()
+        auth_logs = [log for log in logs if log.endpoint.startswith("/api/auth/")]
+        self.assertTrue(auth_logs, "auth requests should still be logged")
+        for log in auth_logs:
+            self.assertIsNone(log.request_body, f"{log.endpoint} body should not be stored")
+        for log in logs:
+            body = log.request_body or ""
+            self.assertNotIn(self.PASSWORD, body)
+            self.assertNotIn(self.NEW_PASSWORD, body)
+
+    def test_non_auth_json_body_is_redacted(self):
+        client = self.client()
+        resp = self.register(client, "grace@finrobot-test.local", "GracePass123!", "Grace")
+        self.assertEqual(resp.status_code, 200, resp.text)
+
+        with patch.object(self.web_main, "execute_analysis_pipeline"):
+            resp = client.post(
+                "/api/run",
+                json={
+                    "ticker": "ZZLOG",
+                    "company_name": "Log Test Co",
+                    "password": "NonAuthSecret-1",
+                    "options": {"API_KEY": "NonAuthSecret-2", "clientSecret": "NonAuthSecret-3"},
+                },
+            )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.web_main.tasks.pop(resp.json()["task_id"], None)
+
+        logs = [log for log in self.request_logs() if log.endpoint == "/api/run"]
+        self.assertTrue(logs)
+        stored = json.loads(logs[-1].request_body)
+        self.assertEqual(stored["ticker"], "ZZLOG")
+        self.assertEqual(stored["password"], "[REDACTED]")
+        self.assertEqual(stored["options"]["API_KEY"], "[REDACTED]")
+        self.assertEqual(stored["options"]["clientSecret"], "[REDACTED]")
+        self.assertNotIn("NonAuthSecret", logs[-1].request_body)
+
+    def test_sanitize_request_body(self):
+        from finrobot_equity.web_app.middleware.request_logger import sanitize_request_body
+
+        self.assertIsNone(sanitize_request_body("/api/auth/login", b"email=a%40b.c&password=x"))
+        self.assertIsNone(sanitize_request_body("/api/auth/login", b'{"password": "x"}'))
+        self.assertEqual(sanitize_request_body("/api/run", b"plain text"), "plain text")
+        stored = json.loads(sanitize_request_body(
+            "/api/run",
+            b'{"a": 1, "items": [{"token": "t", "Refresh-Token": "r"}], "old_password": "o"}',
+        ))
+        self.assertEqual(stored, {
+            "a": 1,
+            "items": [{"token": "[REDACTED]", "Refresh-Token": "[REDACTED]"}],
+            "old_password": "[REDACTED]",
+        })
 
 
 if __name__ == "__main__":

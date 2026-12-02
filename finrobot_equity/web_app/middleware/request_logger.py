@@ -9,6 +9,52 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.types import ASGIApp
 
 
+# Request bodies of these endpoints are never stored
+NO_BODY_PREFIXES = ("/api/auth/",)
+
+# JSON keys whose values are redacted before a body is stored.
+# Matched case-insensitively, ignoring "_" and "-" (so "newPassword" matches "new_password").
+SENSITIVE_KEYS = {
+    "password", "current_password", "old_password", "new_password", "confirm_password",
+    "token", "access_token", "refresh_token", "api_key", "secret", "client_secret",
+}
+REDACTED = "[REDACTED]"
+
+
+def _normalize_key(key: str) -> str:
+    return key.lower().replace("_", "").replace("-", "")
+
+
+_SENSITIVE_KEYS_NORMALIZED = {_normalize_key(k) for k in SENSITIVE_KEYS}
+
+
+def redact_sensitive(value):
+    """Return a copy of a decoded JSON value with sensitive keys redacted (nested included)."""
+    if isinstance(value, dict):
+        return {
+            k: REDACTED if isinstance(k, str) and _normalize_key(k) in _SENSITIVE_KEYS_NORMALIZED
+            else redact_sensitive(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [redact_sensitive(v) for v in value]
+    return value
+
+
+def sanitize_request_body(path: str, body: bytes):
+    """Return the request body as it may be stored in request logs, or None."""
+    if path == "/api/auth" or path.startswith(NO_BODY_PREFIXES):
+        return None
+    text = body.decode("utf-8")
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return text[:5000]
+    if isinstance(data, (dict, list)):
+        text = json.dumps(redact_sensitive(data), ensure_ascii=False)
+    return text[:5000]
+
+
 class RequestLoggerMiddleware(BaseHTTPMiddleware):
     """Middleware to log all API requests to database"""
     
@@ -67,7 +113,7 @@ class RequestLoggerMiddleware(BaseHTTPMiddleware):
             try:
                 body = await request.body()
                 if body and len(body) < 10000:  # Limit to 10KB
-                    request_body = body.decode("utf-8")[:5000]  # Limit stored size
+                    request_body = sanitize_request_body(path, body)  # Redacted, limited size
             except Exception:
                 pass
         

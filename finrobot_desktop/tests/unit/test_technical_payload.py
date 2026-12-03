@@ -6,7 +6,7 @@ their graceful degradation when individual data sources are missing.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -51,7 +51,13 @@ class _StubDataLayer:
 
     async def fetch(self, data_type: str, ticker: str) -> DataResult:
         if data_type == "price" and self.with_price:
-            history = [{"date": f"2025-{m:02d}-01", "close": 150.0 + m} for m in range(1, 13)]
+            # 12 bars, 30 days apart, ending yesterday: always inside the trailing
+            # 1-year window load_price_history keeps, whatever today's date is.
+            end = datetime.now(tz=timezone.utc).date() - timedelta(days=1)
+            history = [
+                {"date": (end - timedelta(days=30 * (12 - m))).isoformat(), "close": 150.0 + m}
+                for m in range(1, 13)
+            ]
             return DataResult(
                 data={"current_price": 162.0, "price_history": history},
                 provider="stub",

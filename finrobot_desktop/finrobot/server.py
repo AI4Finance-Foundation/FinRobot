@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import sqlite3
@@ -1403,19 +1405,24 @@ async def health(request: Request) -> dict[str, Any]:
     """Readiness probe for the Tauri shell's sidecar poll.
 
     Stays auth-exempt (see ``finrobot.auth._EXEMPT_PATHS``) because the shell
-    polls it before the WebView — and hence the token — exists. It echoes the
-    per-launch capability token back so the readiness loop can prove the
-    backend answering on :8321 is *its own* spawned child, not a stale or
-    foreign process squatting the port. The probe does not require the caller
-    to present the token; this is an identity stamp, not an auth gate.
+    polls it before the WebView — and hence the token — exists. The response
+    never contains the capability token itself. Instead, the readiness loop
+    sends a random ``nonce`` query parameter and the server answers with
+    ``token_proof = HMAC-SHA256(key=token, msg=nonce)`` as hex. The shell,
+    which minted the token, computes the same value and compares it in
+    constant time, proving the backend answering on :8321 is *its own*
+    spawned child, not a stale or foreign process squatting the port. The
+    probe does not require the caller to present the token; this is an
+    identity check, not an auth gate.
 
-    When no token is configured (browser dev loop, live-backend posture,
-    tests) the ``token`` field is omitted, keeping the response backward
-    compatible with callers that only read ``status``.
+    Without a ``nonce``, or when no token is configured (browser dev loop,
+    live-backend posture, tests), ``token_proof`` is omitted and the response
+    is a plain readiness body, backward compatible with callers that only
+    read ``status``.
 
     ``status`` is ``starting`` until the post-yield warmup wires the data layer
     (``engine_ready``) — but the response is ALWAYS HTTP 200, so sidecar.rs (which
-    checks 200 + token, never the status string) shows the WebView immediately and
+    checks 200 + token_proof, never the status string) shows the WebView immediately and
     the frontend polls ``engine_ready`` / ``agents_ready`` to gate live-data and AI
     UI. Both default True when unset (test harnesses without a lifespan), matching
     routes/_ready.py, so the legacy ``status: ready`` contract holds for them.
@@ -1429,6 +1436,9 @@ async def health(request: Request) -> dict[str, Any]:
         "agents_ready": agents_ready,
     }
     token = get_capability_token()
-    if token:
-        body["token"] = token
+    nonce = request.query_params.get("nonce")
+    if token and nonce:
+        body["token_proof"] = hmac.new(
+            token.encode("utf-8"), nonce.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
     return body

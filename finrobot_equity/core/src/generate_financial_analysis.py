@@ -22,6 +22,7 @@ from modules.catalyst_analyzer import CatalystAnalyzer
 from modules.news_integrator import NewsIntegrator, get_enhanced_company_news
 from modules.retail_sentiment_client import RetailSentimentClient
 from modules.statement_fallback import income_statement_from_alpha_vantage
+from modules.news_fallback import company_news_from_webrouter
 
 def main():
     parser = argparse.ArgumentParser(description="Generate financial analysis data using FMP API instead of PDF extraction.")
@@ -54,6 +55,7 @@ def main():
     parser.add_argument("--enable-sensitivity-analysis", action="store_true", help="Enable sensitivity analysis for forecasts")
     parser.add_argument("--enable-catalyst-analysis", action="store_true", help="Enable catalyst identification and analysis")
     parser.add_argument("--enable-enhanced-news", action="store_true", help="Enable enhanced news integration with categorization")
+    parser.add_argument("--enable-web-news-fallback", action="store_true", help="When FMP returns no news, search the web for news and SEC filings through WebRouter (no key; pip install webrouter)")
 
     # Forecast Configuration
     parser.add_argument("--revenue-growth-2025", type=float, default=0.05, help="Revenue growth assumption for 2025E (default: 5%)")
@@ -251,6 +253,21 @@ def main():
                     days_back=args.news_days_back,
                     limit=args.news_limit
                 )
+                if not enhanced_news_data.get('articles') and args.enable_web_news_fallback:
+                    web_news = company_news_from_webrouter(
+                        ticker=args.company_ticker,
+                        company_name=args.company_name,
+                        days_back=args.news_days_back,
+                        limit=args.news_limit
+                    )
+                    if web_news:
+                        enhanced_news_data = get_enhanced_company_news(
+                            ticker=args.company_ticker,
+                            api_key=None,
+                            days_back=args.news_days_back,
+                            limit=args.news_limit,
+                            raw_news=web_news
+                        )
                 company_news = enhanced_news_data.get('articles', [])
                 
                 # 保存增强版新闻数据
@@ -272,6 +289,13 @@ def main():
                     days_back=args.news_days_back,
                     limit=args.news_limit
                 )
+                if not company_news and args.enable_web_news_fallback:
+                    company_news = company_news_from_webrouter(
+                        ticker=args.company_ticker,
+                        company_name=args.company_name,
+                        days_back=args.news_days_back,
+                        limit=args.news_limit
+                    )
             
             if company_news:
                 news_output_path = os.path.join(output_dir, "company_news.json")

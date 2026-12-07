@@ -49,11 +49,14 @@ cp finrobot_equity/core/config/config.ini.example finrobot_equity/core/config/co
 fmp_api_key    = YOUR_FMP_API_KEY       # https://financialmodelingprep.com/developer
 openai_api_key = YOUR_OPENAI_API_KEY    # https://platform.openai.com/account/api-keys
 adanos_api_key = YOUR_ADANOS_API_KEY    # optional — enables Retail Sentiment Insights
+alpha_vantage_api_key = YOUR_ALPHA_VANTAGE_API_KEY  # optional — income statement fallback
 ```
 
 `config.ini` is gitignored; `config.ini.example` is the file under version control.
 
 With `adanos_api_key` set, the pipeline adds an optional **Retail Sentiment Insights** layer on top of the news workflow — structured snapshots of public retail activity across Reddit, X.com, financial news, and Polymarket.
+
+With `alpha_vantage_api_key` set, a run whose FMP income statement request fails (plan limits, legacy endpoints, quota) fetches the statement from Alpha Vantage instead of stopping. The call goes through [WebRouter](https://github.com/Nimbleway/webrouter)'s data API client, which sends only this key to Alpha Vantage and masks it out of error messages; install it with `pip install webrouter` (Python 3.11+). Without the key, nothing changes.
 
 ### 2. Run the web app
 
@@ -169,6 +172,7 @@ finrobot_equity/
 │   │       ├── catalyst_analyzer.py         #     Catalyst identification
 │   │       ├── news_integrator.py           #     News integration
 │   │       ├── retail_sentiment_client.py   #     Optional retail sentiment
+│   │       ├── statement_fallback.py        #     Optional Alpha Vantage income statement fallback
 │   │       ├── text_generator_agents.py     #     LLM orchestration
 │   │       ├── enhanced_text_generator.py   #     Narrative post-processing
 │   │       ├── chart_generator.py           #     Chart rendering
@@ -182,7 +186,8 @@ finrobot_equity/
 │   │       └── equity_agents/               #     The eight section writers
 │   ├── output/                              #   Generated + checked-in sample reports
 │   └── tests/                               #   test_generate_report, test_modules,
-│                                            #   test_retail_sentiment_client
+│                                            #   test_retail_sentiment_client,
+│                                            #   test_statement_fallback
 └── web_app/                                 # FastAPI web interface
     ├── main.py                              #   App entry point & API routes
     ├── auth.py                              #   Auth (local + GitHub OAuth)
@@ -226,6 +231,7 @@ Run from this directory, or from the repo root as `./finrobot_equity/deploy.sh �
 | `FINROBOT_ADMIN_PASSWORD` | random | Initial admin password — printed on first start if unset |
 | `ADANOS_API_KEY` | — | Retail sentiment key (alternative to `config.ini`) |
 | `ADANOS_BASE_URL` | provider default | Override the retail sentiment endpoint |
+| `ALPHAVANTAGE_API_KEY` | — | Income statement fallback key (alternative to `config.ini`) |
 
 ### External services
 
@@ -234,6 +240,7 @@ Run from this directory, or from the repo root as `./finrobot_equity/deploy.sh �
 | [Financial Modeling Prep](https://financialmodelingprep.com/developer) | Yes | Financial data, market metrics, peer comparison |
 | [OpenAI](https://platform.openai.com/) | Yes | Narrative generation for report sections |
 | Adanos Finance API | No | Retail sentiment across Reddit, X.com, financial news, Polymarket |
+| [Alpha Vantage](https://www.alphavantage.co/) via [WebRouter](https://docs.webrouter.net/) | No | Income statement when FMP cannot serve it |
 
 ### Tests
 

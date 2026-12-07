@@ -21,6 +21,7 @@ from modules.sensitivity_analyzer import SensitivityAnalyzer
 from modules.catalyst_analyzer import CatalystAnalyzer
 from modules.news_integrator import NewsIntegrator, get_enhanced_company_news
 from modules.retail_sentiment_client import RetailSentimentClient
+from modules.statement_fallback import income_statement_from_alpha_vantage
 
 def main():
     parser = argparse.ArgumentParser(description="Generate financial analysis data using FMP API instead of PDF extraction.")
@@ -84,11 +85,13 @@ def main():
     openai_base_url = None
     adanos_api_key = os.getenv("ADANOS_API_KEY")
     adanos_base_url = os.getenv("ADANOS_BASE_URL", "https://api.adanos.com")
+    alpha_vantage_api_key = os.getenv("ALPHAVANTAGE_API_KEY")
     try:
         config = load_config(args.config_file)
         fmp_api_key = get_api_key(config, section="API_KEYS", key="fmp_api_key")
         adanos_api_key = config.get("API_KEYS", "adanos_api_key", fallback=adanos_api_key)
         adanos_base_url = config.get("API_KEYS", "adanos_base_url", fallback=adanos_base_url)
+        alpha_vantage_api_key = config.get("API_KEYS", "alpha_vantage_api_key", fallback=alpha_vantage_api_key)
         if args.generate_text_sections:
             openai_api_key = get_api_key(config, section="API_KEYS", key="openai_api_key")
             # Try to get base_url for proxy services (like SiliconFlow)
@@ -122,6 +125,16 @@ def main():
         period=args.period, 
         limit=args.years_limit
     )
+
+    # Optional fallback: fetch the income statement from Alpha Vantage through WebRouter
+    if (financial_data.get('income_statement') is None or financial_data['income_statement'].empty) and alpha_vantage_api_key:
+        print("FMP income statement unavailable, trying the Alpha Vantage fallback...")
+        financial_data['income_statement'] = income_statement_from_alpha_vantage(
+            ticker=args.company_ticker,
+            api_key=alpha_vantage_api_key,
+            period=args.period,
+            limit=args.years_limit
+        )
 
     # Check if we got the required data
     if financial_data.get('income_statement') is None or financial_data['income_statement'].empty:

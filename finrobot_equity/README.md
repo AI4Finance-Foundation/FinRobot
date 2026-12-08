@@ -58,6 +58,8 @@ With `adanos_api_key` set, the pipeline adds an optional **Retail Sentiment Insi
 
 With `alpha_vantage_api_key` set, a run whose FMP income statement request fails (plan limits, legacy endpoints, quota) fetches the statement from Alpha Vantage instead of stopping. The call goes through [WebRouter](https://github.com/Nimbleway/webrouter)'s data API client, which sends only this key to Alpha Vantage and masks it out of error messages; install it with `pip install webrouter` (Python 3.11+). Without the key, nothing changes.
 
+With `--enable-web-news-fallback` on `generate_financial_analysis.py`, a run whose FMP news request returns nothing (FMP's `stock_news` is a legacy endpoint that many keys get HTTP 402/403 on) searches the web for recent company news and SEC filings through [WebRouter](https://docs.webrouter.net/), reads the top five pages as plain text, and feeds them to the news summary and catalyst steps in FMP's news format. It needs no API key and `pip install webrouter` (Python 3.11+); the router does not read credentials from the environment. Keyless search results often carry no publish date, so the date window keeps undated articles. Without the flag, nothing changes.
+
 ### 2. Run the web app
 
 From this directory:
@@ -173,6 +175,7 @@ finrobot_equity/
 │   │       ├── news_integrator.py           #     News integration
 │   │       ├── retail_sentiment_client.py   #     Optional retail sentiment
 │   │       ├── statement_fallback.py        #     Optional Alpha Vantage income statement fallback
+│   │       ├── news_fallback.py             #     Optional keyless web news and filings fallback
 │   │       ├── text_generator_agents.py     #     LLM orchestration
 │   │       ├── enhanced_text_generator.py   #     Narrative post-processing
 │   │       ├── chart_generator.py           #     Chart rendering
@@ -187,7 +190,8 @@ finrobot_equity/
 │   ├── output/                              #   Generated + checked-in sample reports
 │   └── tests/                               #   test_generate_report, test_modules,
 │                                            #   test_retail_sentiment_client,
-│                                            #   test_statement_fallback
+│                                            #   test_statement_fallback,
+│                                            #   test_news_fallback
 └── web_app/                                 # FastAPI web interface
     ├── main.py                              #   App entry point & API routes
     ├── auth.py                              #   Auth (local + GitHub OAuth)
@@ -241,6 +245,7 @@ Run from this directory, or from the repo root as `./finrobot_equity/deploy.sh �
 | [OpenAI](https://platform.openai.com/) | Yes | Narrative generation for report sections |
 | Adanos Finance API | No | Retail sentiment across Reddit, X.com, financial news, Polymarket |
 | [Alpha Vantage](https://www.alphavantage.co/) via [WebRouter](https://docs.webrouter.net/) | No | Income statement when FMP cannot serve it |
+| Web search and page reading via [WebRouter](https://docs.webrouter.net/) | No | Company news and SEC filings when FMP returns no news (`--enable-web-news-fallback`) |
 
 ### Tests
 

@@ -215,8 +215,6 @@ def project_ebitda_for_peers(df_ebitda_historical: pd.DataFrame, num_projection_
     if df_projected.empty:
         return df_projected
 
-    last_historical_year = df_projected.index.max()
-    
     for company in df_projected.columns:
         historical_values = df_projected[company].dropna()
         if len(historical_values) < 2:
@@ -230,8 +228,11 @@ def project_ebitda_for_peers(df_ebitda_historical: pd.DataFrame, num_projection_
             avg_growth_rate = growth_rates.mean()
 
         current_ebitda = historical_values.iloc[-1]
+        # Project from this company's own last reported year: peers with
+        # different fiscal calendars can end in different years.
+        last_reported_year = historical_values.index.max()
         for i in range(1, num_projection_years + 1):
-            projection_year = last_historical_year + i
+            projection_year = last_reported_year + i
             current_ebitda = current_ebitda * (1 + avg_growth_rate)
             df_projected.loc[projection_year, company] = current_ebitda
             

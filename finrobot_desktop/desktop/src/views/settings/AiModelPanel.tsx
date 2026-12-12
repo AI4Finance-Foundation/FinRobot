@@ -439,7 +439,10 @@ export function AiModelPanel({
                   <span className={`settings-test-result${testState.ok ? ' is-ok' : ' is-bad'}`}>
                     {testState.ok ? '✓ ' : '✗ '}
                     {t(`settings.test.result.${testState.code ?? 'unknown'}`)}
-                    {!testState.ok && testState.detail && testState.code === 'http'
+                    {/* raw provider detail where the code alone isn't actionable */}
+                    {!testState.ok &&
+                    testState.detail &&
+                    (testState.code === 'http' || testState.code === 'unknown')
                       ? ` (${testState.detail})`
                       : ''}
                   </span>

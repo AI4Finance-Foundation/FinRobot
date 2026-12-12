@@ -14,17 +14,51 @@ One place owns "make the cheapest possible real call and classify the failure":
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
 
 from finrobot.config import FinRobotSettings
+
+
+def _exception_chain(exc: BaseException) -> Iterator[BaseException]:
+    """``exc`` followed by its causes (``raise ... from``) / contexts, cycle-safe."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        yield current
+        current = current.__cause__ or current.__context__
+
+
+def _transport_failure_code(exc: BaseException) -> str | None:
+    """'connect' / 'timeout' when the call never got an HTTP response, else None.
+
+    The OpenAI and Anthropic SDKs wrap httpx transport errors in their own
+    ``APIConnectionError`` / ``APITimeoutError`` (detail: just "Connection
+    error."), so checking only the raised type sent every unreachable
+    openai-compatible endpoint (LM Studio, Ollama, vLLM) to 'unknown'.
+    """
+    import httpx
+
+    for err in _exception_chain(exc):
+        # ConnectTimeout is a TimeoutException, but the server was never reached
+        if isinstance(err, (httpx.ConnectError, httpx.ConnectTimeout)):
+            return "connect"
+        if isinstance(err, httpx.TimeoutException):
+            return "timeout"
+        sdk_names = {cls.__name__ for cls in type(err).__mro__}
+        if "APITimeoutError" in sdk_names:
+            return "timeout"
+        if "APIConnectionError" in sdk_names:
+            return "connect"
+    return None
 
 
 def classify_provider_error(exc: BaseException) -> tuple[str, str]:
     """Map a provider call failure to (code, raw English detail).
 
     Stable ``code`` vocabulary the UI localizes: ok | no_key | no_model | auth |
-    connect | not_found | http | unknown.
+    connect | timeout | not_found | http | unknown.
     """
-    import httpx
     from pydantic_ai.exceptions import ModelHTTPError
 
     detail = str(exc)[:200] or type(exc).__name__
@@ -34,8 +68,9 @@ def classify_provider_error(exc: BaseException) -> tuple[str, str]:
         if exc.status_code == 404:
             return "not_found", detail
         return "http", detail
-    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
-        return "connect", detail
+    transport_code = _transport_failure_code(exc)
+    if transport_code is not None:
+        return transport_code, detail
     low = str(exc).lower()
     if any(s in low for s in ("api key", "api_key", "unauthorized", "authentication")):
         return "auth", detail

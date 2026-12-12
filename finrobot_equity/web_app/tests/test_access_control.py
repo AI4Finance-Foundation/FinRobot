@@ -16,9 +16,14 @@ from finrobot_equity.web_app import main as web_main
 from finrobot_equity.web_app.database import crud
 from finrobot_equity.web_app.database.connection import SessionLocal
 
-# Redirect task logs into the temporary directory
+# Redirect task logs and generated output into the temporary directory
 web_main.LOGS_DIR = os.path.join(_TMP_DIR.name, "logs")
 os.makedirs(web_main.LOGS_DIR, exist_ok=True)
+web_main.OUTPUT_DIR = os.path.join(_TMP_DIR.name, "output")
+os.makedirs(web_main.OUTPUT_DIR, exist_ok=True)
+
+REPORT_NAME = "Professional_Equity_Report_ZZTEST.html"
+REPORT_MARKER = "FINROBOT-OUTPUT-CANARY"
 
 
 def _register_and_login(client: TestClient, email: str, password: str, name: str) -> TestClient:
@@ -62,6 +67,14 @@ class TestAccessControl(unittest.TestCase):
             )
             assert resp.status_code == 200, resp.text
             cls.alice_task_id = resp.json()["task_id"]
+
+        # A generated report for Alice's ticker, plus a file outside any ticker dir
+        report_dir = os.path.join(web_main.OUTPUT_DIR, "ZZTEST", "report")
+        os.makedirs(report_dir, exist_ok=True)
+        with open(os.path.join(report_dir, REPORT_NAME), "w", encoding="utf-8") as f:
+            f.write(f"<html>{REPORT_MARKER}</html>")
+        with open(os.path.join(_TMP_DIR.name, "secret.txt"), "w", encoding="utf-8") as f:
+            f.write("outside output dir")
 
     @classmethod
     def tearDownClass(cls):
@@ -139,6 +152,49 @@ class TestAccessControl(unittest.TestCase):
             self.assertEqual(self.bob_client.get(f"/api/status/{bad_id}").status_code, 404)
             self.assertEqual(self.bob_client.get(f"/api/logs/{bad_id}").status_code, 404)
             self.assertEqual(self.bob_client.get(f"/api/logs/{bad_id}/download").status_code, 404)
+
+    # ---- Generated report files (/output) ----
+
+    def test_output_report_requires_authentication(self):
+        resp = self.anon_client.get(f"/output/ZZTEST/report/{REPORT_NAME}")
+        self.assertEqual(resp.status_code, 401)
+        self.assertNotIn(REPORT_MARKER, resp.text)
+
+    def test_owner_and_admin_can_open_report(self):
+        for client in (self.alice_client, self.admin_client):
+            resp = client.get(f"/output/ZZTEST/report/{REPORT_NAME}")
+            self.assertEqual(resp.status_code, 200)
+            self.assertIn(REPORT_MARKER, resp.text)
+
+    def test_other_user_cannot_open_report(self):
+        resp = self.bob_client.get(f"/output/ZZTEST/report/{REPORT_NAME}")
+        self.assertEqual(resp.status_code, 404)
+        self.assertNotIn(REPORT_MARKER, resp.text)
+
+    def test_missing_report_file_returns_404(self):
+        resp = self.alice_client.get("/output/ZZTEST/report/does_not_exist.html")
+        self.assertEqual(resp.status_code, 404)
+
+    def test_output_path_traversal_is_rejected(self):
+        for path in [
+            "/output/ZZTEST/..%2F..%2Fsecret.txt",
+            "/output/ZZTEST/report%2F..%2F..%2F..%2Fsecret.txt",
+            "/output/..%2Fsecret.txt/x",
+        ]:
+            for client in (self.alice_client, self.admin_client):
+                resp = client.get(path)
+                self.assertEqual(resp.status_code, 404, path)
+                self.assertNotIn("outside output dir", resp.text)
+
+    def test_report_listing_is_limited_to_owner(self):
+        alice = self.alice_client.get("/api/reports/ZZTEST")
+        self.assertEqual(alice.status_code, 200)
+        self.assertIn(REPORT_NAME, alice.json()["reports"])
+
+        # Same empty response as a ticker with no reports, so nothing leaks
+        bob = self.bob_client.get("/api/reports/ZZTEST")
+        self.assertEqual(bob.status_code, 200)
+        self.assertEqual(bob.json()["reports"], [])
 
 
 if __name__ == "__main__":

@@ -83,11 +83,16 @@ async def ensure_llm_reachable(request: Request) -> None:
         request.app.state.llm_probe_gate = gate
     ok, code, detail = await gate.ensure(request.app.state.deps.settings)
     if not ok:
+        fix = (
+            "check the Base URL and that the model server is running"
+            if code in ("connect", "timeout")
+            else "fix the API key"
+        )
         raise HTTPException(
             status_code=503,
             detail=(
                 f"AI model connection check failed ({code}): "
-                f"{detail or 'provider unreachable'} — fix the API key in Settings → AI Model."
+                f"{detail or 'provider unreachable'} — {fix} in Settings → AI Model."
             ),
         )
 

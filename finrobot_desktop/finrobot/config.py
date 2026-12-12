@@ -121,6 +121,9 @@ class ProviderConfig(BaseModel):
 # ``models`` is a short list of *suggestions* only — the model id field in the UI
 # is free text, so the user can run any model the provider exposes (we can't keep
 # a complete, current list of every model id, and don't pretend to).
+# Sent as the API key to a keyless custom openai-compatible provider.
+_KEYLESS_PLACEHOLDER = "not-needed"
+
 BUILTIN_PROVIDERS: tuple[ProviderConfig, ...] = (
     ProviderConfig(
         id="anthropic",
@@ -352,6 +355,22 @@ class FinRobotSettings(BaseSettings):
         """The configured API key for a provider id, or None."""
         return self._provider_keys.get(provider_id) or None
 
+    def provider_requires_key(self, provider_id: str) -> bool:
+        """Whether a provider can't be used without an API key.
+
+        Built-ins (Anthropic / OpenAI) always need one. A custom
+        openai-compatible provider may not: local servers such as LM Studio,
+        Ollama and vLLM accept any (or no) key, so the key is optional there and
+        a wrong-key remote endpoint still fails the live probe with ``auth``.
+        """
+        cfg = self.provider_by_id(provider_id)
+        if cfg is None:
+            return True
+        if cfg.kind == "test":
+            return False
+        is_custom = any(p.id == provider_id for p in self.custom_providers)
+        return not (is_custom and cfg.kind == "openai-compatible")
+
     @staticmethod
     def _parse_model_name(name: str) -> tuple[str, str]:
         provider_id, sep, model_id = name.partition(":")
@@ -423,7 +442,7 @@ class FinRobotSettings(BaseSettings):
             )
         if cfg.kind == "test":
             return  # a provider explicitly declared as a test stub
-        if not self.provider_key(provider_id):
+        if self.provider_requires_key(provider_id) and not self.provider_key(provider_id):
             raise ValueError(
                 f"No API key configured for provider '{provider_id}' "
                 f"(required by model '{name}'). "
@@ -455,7 +474,7 @@ class FinRobotSettings(BaseSettings):
             return False
         if cfg.kind == "test":
             return True
-        return bool(self.provider_key(provider_id))
+        return bool(self.provider_key(provider_id)) or not self.provider_requires_key(provider_id)
 
     def runtime_config_error(self) -> str | None:
         """The startup_error banner string for a STRUCTURALLY broken config,
@@ -549,6 +568,10 @@ class FinRobotSettings(BaseSettings):
             from pydantic_ai.models.openai import OpenAIChatModel
             from pydantic_ai.providers.openai import OpenAIProvider
 
+            if not api_key and not self.provider_requires_key(provider_id):
+                # Keyless local server: the OpenAI client refuses an empty key,
+                # and these servers ignore whatever placeholder is sent.
+                api_key = _KEYLESS_PLACEHOLDER
             return OpenAIChatModel(
                 model_id,
                 provider=OpenAIProvider(

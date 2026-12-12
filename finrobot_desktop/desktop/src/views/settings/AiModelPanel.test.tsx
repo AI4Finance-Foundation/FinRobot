@@ -178,4 +178,19 @@ describe('AiModelPanel auto-test on save', () => {
       }),
     )
   })
+
+  it('shows the raw detail for an unclassified failure so it is debuggable', () => {
+    renderPanel({
+      testState: { status: 'done', ok: false, code: 'unknown', detail: 'boom: bad JSON' },
+    })
+    expect(screen.getByText(/settings\.test\.result\.unknown \(boom: bad JSON\)/)).toBeTruthy()
+  })
+
+  it('keeps an actionable verdict (✗ connect) free of the raw transport detail', () => {
+    renderPanel({
+      testState: { status: 'done', ok: false, code: 'connect', detail: 'Connection error.' },
+    })
+    expect(screen.getByText(/settings\.test\.result\.connect/)).toBeTruthy()
+    expect(screen.queryByText(/Connection error\./)).toBeNull()
+  })
 })

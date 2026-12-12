@@ -487,7 +487,9 @@ async def test_provider_route(body: TestProviderRequest, request: Request) -> Te
     cfg = settings.provider_by_id(body.provider_id)
     if cfg is None:
         raise HTTPException(status_code=404, detail=f"Unknown provider '{body.provider_id}'.")
-    if cfg.kind != "test" and not settings.provider_key(body.provider_id):
+    if settings.provider_requires_key(body.provider_id) and not settings.provider_key(
+        body.provider_id
+    ):
         return TestProviderResponse(ok=False, code="no_key")
     model_id = (body.model_id or "").strip()
     if not model_id:

@@ -2845,6 +2845,10 @@ msgid "settings.test.result.connect"
 msgstr "无法连接端点——请检查 Base URL"
 
 #. js-lingui-explicit-id
+msgid "settings.test.result.timeout"
+msgstr "端点响应超时——模型可能仍在加载"
+
+#. js-lingui-explicit-id
 msgid "settings.test.result.not_found"
 msgstr "模型不存在——请检查模型 id"
 

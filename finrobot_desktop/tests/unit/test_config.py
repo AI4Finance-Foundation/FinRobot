@@ -362,6 +362,40 @@ class TestEmptyModelOnboarding:
         s = get_settings(model_name="test:test")
         assert s.is_model_configured is True
 
+    def test_custom_openai_compatible_provider_needs_no_key(self):
+        # Local servers (LM Studio / Ollama / vLLM) don't use a key (issue #120)
+        lm = ProviderConfig(
+            id="lmstudio",
+            label="LM Studio",
+            kind="openai-compatible",
+            base_url="http://127.0.0.1:1234/v1",
+        )
+        s = get_settings(model_name="lmstudio:qwen", custom_providers=[lm])
+        assert s.provider_requires_key("lmstudio") is False
+        assert s.is_model_configured is True
+        s.validate_runtime_config()  # must not raise
+
+    def test_builtin_providers_still_need_a_key(self):
+        for model in ("openai:gpt-4o", "anthropic:claude-sonnet-4-6"):
+            s = get_settings(model_name=model)
+            assert s.provider_requires_key(model.split(":")[0]) is True
+            assert s.is_model_configured is False
+
+    def test_keyless_custom_provider_sends_placeholder_key(self):
+        lm = ProviderConfig(
+            id="lmstudio",
+            label="LM Studio",
+            kind="openai-compatible",
+            base_url="http://127.0.0.1:1234/v1",
+        )
+        s = get_settings(model_name="lmstudio:qwen", custom_providers=[lm])
+        model = s.create_model()
+        assert model.client.api_key == "not-needed"
+        keyed = get_settings(
+            model_name="lmstudio:qwen", custom_providers=[lm], provider_keys={"lmstudio": "real"}
+        )
+        assert keyed.create_model().client.api_key == "real", "a stored key still wins"
+
     def test_unknown_provider_is_not_configured(self):
         s = get_settings(model_name="bogus:model-x")
         assert s.is_model_configured is False

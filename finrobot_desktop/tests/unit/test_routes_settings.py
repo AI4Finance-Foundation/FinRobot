@@ -27,7 +27,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from finrobot.config import FinRobotSettings, get_settings
+from finrobot.config import FinRobotSettings, ProviderConfig, get_settings
 from finrobot.routes.settings import (
     _DATA_PROBES,
     _merge_non_secret_settings,
@@ -1269,6 +1269,31 @@ async def test_test_provider_no_key_returns_not_ok(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_test_provider_keyless_custom_provider_is_probed(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """A custom openai-compatible provider (e.g. LM Studio) without a key is
+    probed live instead of short-circuiting to no_key (issue #120)."""
+    probe = AsyncMock(return_value=MagicMock())
+    monkeypatch.setattr("pydantic_ai.direct.model_request", probe)
+    lm = ProviderConfig(
+        id="lmstudio",
+        label="LM Studio",
+        kind="openai-compatible",
+        base_url="http://127.0.0.1:1234/v1",
+    )
+    settings = get_settings(model_name="openai:gpt-4o", custom_providers=[lm])
+    app = _make_app(tmp_path, settings=settings)
+    async with _client(app) as c:
+        resp = await c.post(
+            "/api/settings/test-provider", json={"provider_id": "lmstudio", "model_id": "qwen"}
+        )
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"ok": True, "code": "ok", "detail": ""}
+    probe.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_test_provider_blank_model_returns_no_model_without_first_suggestion(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
@@ -1643,6 +1668,44 @@ class TestClassifyProviderError:
 
         code, _ = _classify_provider_error(httpx.ConnectError("refused"))
         assert code == "connect"
+
+    def test_openai_sdk_connection_error_is_connect(self) -> None:
+        """openai-compatible providers (LM Studio, Ollama, vLLM) raise the SDK's
+        APIConnectionError ("Connection error."), not httpx's — issue #120."""
+        import httpx
+        import openai
+
+        from finrobot.llm_probe import classify_provider_error as _classify_provider_error
+
+        request = httpx.Request("POST", "http://192.0.2.1:8234/v1/chat/completions")
+        try:
+            try:
+                raise httpx.ConnectError("refused")
+            except httpx.ConnectError as err:
+                raise openai.APIConnectionError(request=request) from err
+        except openai.APIConnectionError as exc:
+            assert _classify_provider_error(exc)[0] == "connect"
+        # also without the httpx cause attached
+        assert _classify_provider_error(openai.APIConnectionError(request=request))[0] == "connect"
+
+    def test_timeouts_are_timeout(self) -> None:
+        import httpx
+        import openai
+
+        from finrobot.llm_probe import classify_provider_error as _classify_provider_error
+
+        request = httpx.Request("POST", "http://localhost:1234/v1/chat/completions")
+        assert _classify_provider_error(httpx.ReadTimeout("slow"))[0] == "timeout"
+        assert _classify_provider_error(openai.APITimeoutError(request=request))[0] == "timeout"
+        # a connect timeout never reached the server
+        assert _classify_provider_error(httpx.ConnectTimeout("no route"))[0] == "connect"
+
+    def test_cause_chain_is_cycle_safe(self) -> None:
+        from finrobot.llm_probe import classify_provider_error as _classify_provider_error
+
+        a, b = RuntimeError("a"), RuntimeError("b")
+        a.__cause__, b.__cause__ = b, a
+        assert _classify_provider_error(a)[0] == "unknown"
 
     def test_api_key_text_falls_back_to_auth(self) -> None:
         from finrobot.llm_probe import classify_provider_error as _classify_provider_error

@@ -43,7 +43,9 @@ app = FastAPI(title="FinRobot Equity Research", version="1.0.0")
 
 # Mount static files and templates
 app.mount("/static", StaticFiles(directory=os.path.join(PROJECT_ROOT, "web_app", "static")), name="static")
-app.mount("/output", StaticFiles(directory=OUTPUT_DIR), name="output")
+# Generated reports are NOT mounted as public static files: they are served by
+# the authenticated /output/{ticker}/{file_path} route below, which checks that
+# the caller has requested a report for that ticker.
 templates = Jinja2Templates(directory=os.path.join(PROJECT_ROOT, "web_app", "templates"))
 
 # ============== Database Integration ==============
@@ -639,6 +641,58 @@ def require_task_access(task_id: str, user: Dict) -> None:
         raise HTTPException(status_code=404, detail="Task not found")
 
 
+def user_has_ticker_access(ticker: str, user: Dict) -> bool:
+    """True if the caller is an admin or has requested a report for this ticker.
+
+    Output files are stored per ticker (OUTPUT_DIR/<ticker>/...), so ticker
+    ownership is the finest-grained check available for them.
+    """
+    if is_admin(user):
+        return True
+
+    db = SessionLocal()
+    try:
+        owned = db.query(ReportRequest.id).filter(
+            ReportRequest.user_id == user["id"],
+            ReportRequest.ticker == ticker,
+        ).first()
+    finally:
+        db.close()
+    if owned is not None:
+        return True
+
+    return any(
+        task.get("user_id") == user["id"] and (task.get("result") or {}).get("ticker") == ticker
+        for task in tasks.values()
+    )
+
+
+def resolve_ticker_output_path(ticker: str, *parts: str) -> str:
+    """Resolve a path inside OUTPUT_DIR/<ticker>, rejecting anything that escapes it."""
+    output_root = os.path.realpath(OUTPUT_DIR)
+    ticker_root = os.path.realpath(os.path.join(output_root, ticker))
+    if os.path.dirname(ticker_root) != output_root:
+        raise HTTPException(status_code=404, detail="Not found")
+    target = os.path.realpath(os.path.join(ticker_root, *parts))
+    if target != ticker_root and not target.startswith(ticker_root + os.sep):
+        raise HTTPException(status_code=404, detail="Not found")
+    return target
+
+
+@app.get("/output/{ticker}/{file_path:path}")
+async def get_output_file(ticker: str, file_path: str, request: Request):
+    """Serve a generated report file to an authorized user only."""
+    user = get_current_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+
+    target = resolve_ticker_output_path(ticker, file_path)
+    # 404 rather than 403 so other users' tickers can't be enumerated
+    if not user_has_ticker_access(ticker, user) or not os.path.isfile(target):
+        raise HTTPException(status_code=404, detail="Not found")
+    return FileResponse(path=target)
+
+
 @app.get("/api/status/{task_id}")
 async def get_status(task_id: str, request: Request):
     user = get_current_user(request)
@@ -822,9 +876,9 @@ async def list_reports(ticker: str, request: Request):
     user = get_current_user(request)
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    
-    report_dir = os.path.join(OUTPUT_DIR, ticker, "report")
-    if not os.path.exists(report_dir):
+
+    report_dir = resolve_ticker_output_path(ticker, "report")
+    if not user_has_ticker_access(ticker, user) or not os.path.exists(report_dir):
         return {"reports": []}
     
     reports = [f for f in os.listdir(report_dir) if f.endswith((".html", ".pdf"))]

@@ -58,9 +58,11 @@ With `adanos_api_key` set, the pipeline adds an optional **Retail Sentiment Insi
 
 With `alpha_vantage_api_key` set, a run whose FMP income statement request fails (plan limits, legacy endpoints, quota) fetches the statement from Alpha Vantage instead of stopping. The call goes through [WebRouter](https://github.com/Nimbleway/webrouter)'s data API client, which sends only this key to Alpha Vantage and masks it out of error messages; install it with `pip install webrouter` (Python 3.11+). Without the key, nothing changes.
 
-With `--enable-web-news-fallback` on `generate_financial_analysis.py`, a run whose FMP news request returns nothing (FMP's `stock_news` is a legacy endpoint that many keys get HTTP 402/403 on) searches the web for recent company news and SEC filings through [WebRouter](https://docs.webrouter.net/), reads the top five pages as plain text, and feeds them to the news summary and catalyst steps in FMP's news format. It needs no API key and `pip install webrouter` (Python 3.11+); the router does not read credentials from the environment. Keyless search results often carry no publish date, so the date window keeps undated articles. Without the flag, nothing changes.
+With `--enable-web-news-fallback` on `generate_financial_analysis.py`, a run whose FMP news request returns nothing searches the web for recent company news and SEC filings through [WebRouter](https://docs.webrouter.net/), reads the top five pages as plain text, and feeds them to the news summary and catalyst steps in FMP's news format. It needs no API key and `pip install webrouter` (Python 3.11+); the router does not read credentials from the environment. Keyless search results often carry no publish date, so the date window keeps undated articles. Without the flag, nothing changes.
 
 ### 2. Run the web app
+
+To enable the same fallback for a web report, turn on **Web News Fallback** next to **News+** under Enhanced Analysis. It is off by default and works with either setting of **News+**. Install `webrouter` in the Python environment that runs the app.
 
 From this directory:
 

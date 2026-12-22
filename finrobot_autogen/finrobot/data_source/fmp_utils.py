@@ -48,6 +48,15 @@ def _find_10k(ticker_symbol: str, start: str, end: str):
     return None
 
 
+def _revenue_growth(income_data, year_offset, missing):
+    """Growth over the previous fiscal year. Statements are newest first, so that is the next row."""
+    if year_offset + 1 >= len(income_data):
+        return missing
+    revenue = income_data[year_offset]["revenue"]
+    previous = income_data[year_offset + 1]["revenue"]
+    return "{}%".format(round((revenue - previous) / previous * 100, 1))
+
+
 def init_fmp_api(func):
     @wraps(func)
     def wrapper(*args, **kwargs):
@@ -142,29 +151,21 @@ class FMPUtils:
         ticker_symbol: Annotated[str, "ticker symbol"],
         target_date: Annotated[str, "date of the BVPS, should be 'yyyy-mm-dd'"],
     ) -> str:
-        """Get the historical book value per share for a given stock on a given date"""
+        """Get the book value per share of the last fiscal year that ended on or before a given date"""
         # Stable reports bookValuePerShare under ratios (legacy v3 had it in key-metrics)
         data = _fmp_get("ratios", symbol=ticker_symbol, limit=40).json()
 
         if not data:
             return "No data available"
 
-        # 找到最接近目标日期的数据
-        closest_data = None
-        min_date_diff = float("inf")
-        target_date = datetime.strptime(target_date, "%Y-%m-%d")
-        for entry in data:
-            date_of_data = datetime.strptime(entry["date"], "%Y-%m-%d")
-            date_diff = abs(target_date - date_of_data).days
-            if date_diff < min_date_diff:
-                min_date_diff = date_diff
-                closest_data = entry
+        # A later fiscal year was not known yet on target_date
+        cutoff = datetime.strptime(target_date, "%Y-%m-%d")
+        past_data = [entry for entry in data if datetime.strptime(entry["date"], "%Y-%m-%d") <= cutoff]
+        if not past_data:
+            return f"No BVPS data on or before {target_date}"
+        latest = max(past_data, key=lambda entry: entry["date"])
+        return latest.get("bookValuePerShare", "No BVPS data available")
 
-        if closest_data:
-            return closest_data.get("bookValuePerShare", "No BVPS data available")
-        else:
-            return "No close date data found"
-        
     def get_financial_metrics(
         ticker_symbol: Annotated[str, "ticker symbol"],
         years: Annotated[int, "number of the years to search from, default to 4"] = 4
@@ -182,7 +183,7 @@ class FMPUtils:
             if income_data and key_metrics_data and ratios_data:
                 metrics = {
                     "Revenue": round(income_data[year_offset]["revenue"] / 1e6),
-                    "Revenue Growth": "{}%".format(round(((income_data[year_offset]["revenue"] - income_data[year_offset - 1]["revenue"]) / income_data[year_offset - 1]["revenue"])*100,1)),
+                    "Revenue Growth": _revenue_growth(income_data, year_offset, missing="N/A"),
                     "Gross Revenue": round(income_data[year_offset]["grossProfit"] / 1e6),
                     "Gross Margin": round((income_data[year_offset]["grossProfit"] / income_data[year_offset]["revenue"]),2),
                     "EBITDA": round(income_data[year_offset]["ebitda"] / 1e6),
@@ -225,10 +226,7 @@ class FMPUtils:
                 for year_offset in range(years):
                     metrics[year_offset] = {
                         "Revenue": round(income_data[year_offset]["revenue"] / 1e6),
-                        "Revenue Growth": (
-                            "{}%".format(round((income_data[year_offset]["revenue"] - income_data[year_offset - 1]["revenue"]) / income_data[year_offset - 1]["revenue"] * 100, 1))
-                            if year_offset > 0 else None
-                        ),
+                        "Revenue Growth": _revenue_growth(income_data, year_offset, missing=None),
                         "Gross Margin": round((income_data[year_offset]["grossProfit"] / income_data[year_offset]["revenue"]),2),
                         "EBITDA Margin": round((income_data[year_offset]["ebitda"] / income_data[year_offset]["revenue"]),2),
                         "FCF Conversion": round((

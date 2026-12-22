@@ -73,7 +73,7 @@ def fmp(monkeypatch):
         calls.append((path, dict(params or {})))
         if path == "sec-filings-search/symbol":
             return _Resp(SEC_PAGE if params["from"].startswith("2025") or params["to"].startswith("2025") else [])
-        return _Resp(PAYLOADS[path])
+        return _Resp(PAYLOADS[path][: params.get("limit")])
 
     monkeypatch.setattr(fmp_utils.requests, "get", fake_get)
     return calls
@@ -130,10 +130,26 @@ def test_financial_metrics_use_stable_field_names(fmp):
     assert len(fmp) == 3, "each endpoint fetched once, not once per year"
 
 
+def test_revenue_growth_compares_with_previous_fiscal_year(fmp):
+    df = FMPUtils.get_financial_metrics("AAPL", years=3)
+    # 2025: (400 - 380) / 380, 2024: (380 - 370) / 370, 2023 has no earlier year to compare with
+    assert list(df.loc["Revenue Growth"]) == ["N/A", "2.7%", "5.3%"]
+
+
+def test_bvps_ignores_fiscal_years_ending_after_the_date(fmp):
+    # 2025-09-27 is closer, but it had not ended yet on 2025-08-01
+    assert FMPUtils.get_historical_bvps("AAPL", "2025-08-01") == 5.0
+
+
+def test_bvps_without_any_earlier_fiscal_year(fmp):
+    assert FMPUtils.get_historical_bvps("AAPL", "2020-01-01") == "No BVPS data on or before 2020-01-01"
+
+
 def test_competitor_revenue_growth_formula(fmp):
     out = FMPUtils.get_competitor_financial_metrics("AAPL", [], years=2)
     df = out["AAPL"]
-    # (380 - 400) / 400 = -5.0%
-    assert df.loc[1, "Revenue Growth"] == "-5.0%"
+    # row 0 is the latest year: (400 - 380) / 380 = 5.3%
+    assert df.loc[0, "Revenue Growth"] == "5.3%"
+    assert df.loc[1, "Revenue Growth"] is None
     assert df.loc[0, "EV/EBITDA"] == 20.0
     assert df.loc[0, "ROIC"] == "50.0%"

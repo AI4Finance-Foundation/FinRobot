@@ -153,3 +153,25 @@ def test_competitor_revenue_growth_formula(fmp):
     assert df.loc[1, "Revenue Growth"] is None
     assert df.loc[0, "EV/EBITDA"] == 20.0
     assert df.loc[0, "ROIC"] == "50.0%"
+
+
+@pytest.mark.parametrize(
+    "previous_year, previous_revenue, expected",
+    [(2024, 100, "20.0%"), (2023, 100, "N/A"), (2024, 0, "N/A"), (2024, None, "N/A")],
+)
+def test_revenue_growth_needs_a_usable_previous_year(previous_year, previous_revenue, expected):
+    rows = [
+        {"date": "2025-12-31", "fiscalYear": "2025", "revenue": 120},
+        {"date": f"{previous_year}-12-31", "fiscalYear": str(previous_year), "revenue": previous_revenue},
+    ]
+    assert fmp_utils._revenue_growth(rows, 0, missing="N/A") == expected
+
+
+def test_revenue_growth_without_current_revenue():
+    rows = [{"fiscalYear": "2025", "revenue": None}, {"fiscalYear": "2024", "revenue": 100}]
+    assert fmp_utils._revenue_growth(rows, 0, missing=None) is None
+
+
+def test_revenue_growth_without_fiscal_year_labels():
+    rows = [{"date": "2025-12-31", "revenue": 120}, {"date": "2023-12-31", "revenue": 100}]
+    assert fmp_utils._revenue_growth(rows, 0, missing="N/A") == "20.0%"

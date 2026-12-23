@@ -52,8 +52,13 @@ def _revenue_growth(income_data, year_offset, missing):
     """Growth over the previous fiscal year. Statements are newest first, so that is the next row."""
     if year_offset + 1 >= len(income_data):
         return missing
-    revenue = income_data[year_offset]["revenue"]
-    previous = income_data[year_offset + 1]["revenue"]
+    current_row, previous_row = income_data[year_offset], income_data[year_offset + 1]
+    year, previous_year = current_row.get("fiscalYear"), previous_row.get("fiscalYear")
+    if year and previous_year and int(year) - int(previous_year) != 1:
+        return missing
+    revenue, previous = current_row.get("revenue"), previous_row.get("revenue")
+    if revenue is None or not previous:
+        return missing
     return "{}%".format(round((revenue - previous) / previous * 100, 1))
 
 

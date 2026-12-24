@@ -50,7 +50,7 @@ FinRobot evolves alongside the rapid development of AI-agent frameworks. Rather 
 |---|---|---|---|---|
 | **V0** | AutoGen | [`finrobot_autogen/`](./finrobot_autogen/) | Educational / reference | The original FinRobot multi-agent architecture for financial applications |
 | **V1** | OpenAI Agents SDK | [`finrobot_equity/`](./finrobot_equity/) | Self-hosted web app | Equity-research agents, financial analysis, valuation, and automated report generation |
-| **V2** | PydanticAI | [`finrobot_desktop/`](./finrobot_desktop/) | **Production** — also hosted at [finrobot.ai/v2](https://finrobot.ai/v2) | Structured, type-safe agent workflows for professional equity research |
+| **V2** | PydanticAI | [`finrobot_desktop/`](./finrobot_desktop/) | **Production** | Structured, type-safe agent workflows for professional equity research |
 | **V3** | DeepSeek-Harness | FinRobot V3 | In development | More autonomy inside the same verification constraints |
 
 All three are open source. **V2 is the production system** — the deterministic compute engine, the provenance guarantees, and the agent orchestration described below all live there. V0 is kept because it is small enough to read and learn from, not because it is the recommended way to run research today.
@@ -290,34 +290,9 @@ FinRobot/
 │                                # finrobot_equity.web_app.main
 ├── .github/workflows/           # desktop CI (backend 3.11/3.12, frontend Node 22/24)
 ├── setup.py                     # packages V0 (as `finrobot`) + V1 for PyPI
-├── LICENSE NOTICE TRADEMARK_POLICY.md
+├── LICENSE NOTICE TRADEMARK_POLICY.md CONTRIBUTING.md
 └── README.md
 ```
-
----
-
-## 🎬 FinRobot Pro — your personal AI-powered equity research assistant
-
-🌐 https://finrobot.ai/
-
-<div align="center">
-  <a href="https://www.youtube.com/watch?v=ebgPiJINi-k" target="_blank">
-    <img src="https://github.com/user-attachments/assets/de3b9f9c-50aa-49f0-82c6-3d2b938f4670" width="90%" />
-  </a>
-</div>
-
-<p align="center">
-  ▶️ Click the image above to watch the demo video, or see the short preview below.
-</p>
-
-https://github.com/user-attachments/assets/93ec0f1e-e28b-4474-a0bf-a79e0c12f0ff
-
-[FinRobot Pro](https://finrobot.ai/) is an AI-powered equity research platform that automates professional stock analysis using large language models and AI agents:
-
-- **Automated report generation** — professional equity research reports on demand
-- **Financial analysis** — income statements, balance sheets, and cash flows
-- **Valuation analysis** — P/E, EV/EBITDA multiples, and peer comparison
-- **Risk assessment** — comprehensive investment risk evaluation
 
 ---
 

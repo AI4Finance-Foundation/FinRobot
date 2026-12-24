@@ -49,7 +49,10 @@ Commercial use of the FinRobot source code is permitted under the
 Apache License 2.0.
 
 However, use of the FinRobot trademark in commercial offerings
-must comply with this policy.
+must comply with this policy. Organizations seeking to use the
+FinRobot name or logo in a commercial product, service, or domain
+name may request a written Commercial Trademark License from
+AI4Finance Foundation on fair-market, arm's-length terms.
 
 6. Reservation of Rights
 

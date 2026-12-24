@@ -58,11 +58,13 @@ def main():
     parser.add_argument("--enable-web-news-fallback", action="store_true", help="When FMP returns no news, search the web for news and SEC filings through WebRouter (no key; pip install webrouter)")
 
     # Forecast Configuration
-    parser.add_argument("--revenue-growth-2025", type=float, default=0.05, help="Revenue growth assumption for 2025E (default: 5%)")
-    parser.add_argument("--revenue-growth-2026", type=float, default=0.06, help="Revenue growth assumption for 2026E (default: 6%)")
-    parser.add_argument("--revenue-growth-2027", type=float, default=0.04, help="Revenue growth assumption for 2027E (default: 4%)")
-    parser.add_argument("--margin-improvement", type=float, default=0.01, help="Annual margin improvement assumption (default: 1%)")
-    parser.add_argument("--sga-margin-improvement", type=float, default=-0.005, help="SG&A margin change assumption (default: -0.5% efficiency gain)")
+    # The flag names are kept for compatibility. They apply to the first, second
+    # and third year after the latest reported fiscal year, whatever that year is.
+    parser.add_argument("--revenue-growth-2025", type=float, default=0.05, help="Revenue growth assumption for the first forecast year, the year after the latest actual (default: 5%%)")
+    parser.add_argument("--revenue-growth-2026", type=float, default=0.06, help="Revenue growth assumption for the second forecast year (default: 6%%)")
+    parser.add_argument("--revenue-growth-2027", type=float, default=0.04, help="Revenue growth assumption for the third forecast year (default: 4%%)")
+    parser.add_argument("--margin-improvement", type=float, default=0.01, help="Annual margin improvement assumption (default: 1%%)")
+    parser.add_argument("--sga-margin-improvement", type=float, default=-0.005, help="SG&A margin change assumption (default: -0.5%% efficiency gain)")
 
     # API Options
     parser.add_argument("--period", type=str, default="annual", choices=["annual", "quarterly"], help="Data period (annual or quarterly)")
@@ -174,14 +176,19 @@ def main():
     latest_year = max(actual_years) if actual_years else "2024A"
     
     print(f"Using {latest_year} as base year for forecasts")
-    
+
+    # Forecast years follow the base year (2025A -> 2026E, 2027E, 2028E), so a
+    # forecast column never repeats or precedes a year that is already reported.
+    base_year = int(latest_year[:4])
+    forecast_growth = {
+        f"{base_year + 1}E": args.revenue_growth_2025,
+        f"{base_year + 2}E": args.revenue_growth_2026,
+        f"{base_year + 3}E": args.revenue_growth_2027,
+    }
+
     forecast_config = {
         "revenue_base_year": latest_year,
-        "revenue_growth_assumptions": {
-            "2025E": args.revenue_growth_2025, 
-            "2026E": args.revenue_growth_2026, 
-            "2027E": args.revenue_growth_2027
-        }, 
+        "revenue_growth_assumptions": forecast_growth,
         "ebitda_growth_factor": 1.05,
         "margin_improvement": {
             "Contribution Margin": args.margin_improvement, 
@@ -191,9 +198,8 @@ def main():
     }
     
     print(f"Forecast assumptions:")
-    print(f"  Revenue Growth 2025E: {args.revenue_growth_2025*100:.1f}%")
-    print(f"  Revenue Growth 2026E: {args.revenue_growth_2026*100:.1f}%") 
-    print(f"  Revenue Growth 2027E: {args.revenue_growth_2027*100:.1f}%")
+    for forecast_year, growth in forecast_growth.items():
+        print(f"  Revenue Growth {forecast_year}: {growth*100:.1f}%")
     print(f"  Margin Improvement: {args.margin_improvement*100:.1f}% annually")
     print(f"  SG&A Efficiency: {args.sga_margin_improvement*100:.1f}% annually")
     

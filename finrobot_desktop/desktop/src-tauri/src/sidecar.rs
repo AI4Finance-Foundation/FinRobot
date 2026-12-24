@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ring::hmac;
 use tauri::path::BaseDirectory;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_shell::{process::CommandEvent, ShellExt};
@@ -189,11 +190,14 @@ pub fn spawn_and_wait_for_ready(
     // same port. We close that hole two ways:
     //   1. If the child has Terminated (death flag set by the forward task),
     //      bail immediately — never return Ok holding a corpse handle.
-    //   2. Match the capability token echoed by /health against the one we
-    //      minted and handed the child via env. A foreign process cannot read
-    //      our env, so it cannot echo our token. We only enforce this when we
-    //      actually minted a token (it is always set in the spawned-sidecar
-    //      posture; the live-backend dev posture never reaches this function).
+    //   2. Challenge-response on the capability token we minted and handed
+    //      the child via env. Each poll sends a fresh random nonce; the backend
+    //      must answer with token_proof = HMAC-SHA256(key=token, msg=nonce),
+    //      which we verify in constant time. A foreign process cannot read our
+    //      env, so it cannot compute the proof — and /health never returns the
+    //      token itself. We only enforce this when we actually minted a token
+    //      (it is always set in the spawned-sidecar posture; the live-backend
+    //      dev posture never reaches this function).
     let deadline = Instant::now() + Duration::from_secs(READINESS_TIMEOUT_SECS);
     while Instant::now() < deadline {
         if child_dead.load(Ordering::SeqCst) {
@@ -216,34 +220,40 @@ pub fn spawn_and_wait_for_ready(
             );
         }
 
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
         let result = ureq::get("http://127.0.0.1:8321/health")
+            .query("nonce", &nonce)
             .timeout(Duration::from_secs(2))
             .call();
         match result {
             Ok(resp) if resp.status() == 200 => {
-                // When we minted a token, the backend answering must echo it
-                // back — otherwise it is a port squatter, not our child.
+                // When we minted a token, the backend answering must prove it
+                // holds it — otherwise it is a port squatter, not our child.
                 if !capability_token.is_empty() {
                     let body = resp.into_string().unwrap_or_default();
-                    let echoed = serde_json::from_str::<serde_json::Value>(&body)
+                    let proof = serde_json::from_str::<serde_json::Value>(&body)
                         .ok()
-                        .and_then(|v| v.get("token").and_then(|t| t.as_str()).map(str::to_owned));
-                    match echoed {
-                        Some(token) if token == capability_token => {
+                        .and_then(|v| {
+                            v.get("token_proof")
+                                .and_then(|t| t.as_str())
+                                .map(str::to_owned)
+                        });
+                    match proof {
+                        Some(proof) if token_proof_matches(capability_token, &nonce, &proof) => {
                             eprintln!("[sidecar] server ready on http://127.0.0.1:8321");
                             return Ok(child);
                         }
                         _ => {
-                            // 200 but no matching token: a different backend is
+                            // 200 but no valid proof: a different backend is
                             // squatting :8321. Stop trusting it. Our child is
                             // already dead (bind clash) or about to be; the
                             // death-flag check above will turn the next loop
                             // into a clean Err, and the timeout Err is the
                             // backstop if the event is slow to arrive.
                             eprintln!(
-                                "[sidecar] /health on :8321 answered without our \
-                                 capability token — another process is occupying \
-                                 the port; not trusting it"
+                                "[sidecar] /health on :8321 answered without a valid \
+                                 capability token proof — another process is \
+                                 occupying the port; not trusting it"
                             );
                             continue;
                         }
@@ -277,4 +287,50 @@ pub fn spawn_and_wait_for_ready(
     Err(format!(
         "sidecar did not become ready within {READINESS_TIMEOUT_SECS} seconds"
     ))
+}
+
+/// Verify `/health`'s `token_proof`: hex of HMAC-SHA256(key=token, msg=nonce).
+///
+/// `ring::hmac::verify` compares in constant time. Malformed hex is a mismatch.
+fn token_proof_matches(token: &str, nonce: &str, proof_hex: &str) -> bool {
+    let Some(tag) = decode_hex(proof_hex) else {
+        return false;
+    };
+    let key = hmac::Key::new(hmac::HMAC_SHA256, token.as_bytes());
+    hmac::verify(&key, nonce.as_bytes(), &tag).is_ok()
+}
+
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::token_proof_matches;
+
+    // RFC 4231 test case 2: key "Jefe", data "what do ya want for nothing?".
+    const KEY: &str = "Jefe";
+    const DATA: &str = "what do ya want for nothing?";
+    const PROOF: &str = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
+
+    #[test]
+    fn accepts_matching_proof() {
+        assert!(token_proof_matches(KEY, DATA, PROOF));
+        assert!(token_proof_matches(KEY, DATA, &PROOF.to_uppercase()));
+    }
+
+    #[test]
+    fn rejects_wrong_token_nonce_or_malformed_proof() {
+        assert!(!token_proof_matches("jefe", DATA, PROOF));
+        assert!(!token_proof_matches(KEY, "another nonce", PROOF));
+        assert!(!token_proof_matches(KEY, DATA, &PROOF[..62]));
+        assert!(!token_proof_matches(KEY, DATA, "zz"));
+        assert!(!token_proof_matches(KEY, DATA, ""));
+    }
 }

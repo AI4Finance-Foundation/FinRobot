@@ -1,6 +1,7 @@
-FinRobot™ Trademark Policy
-AI4Finance Foundation
-Effective Date: February 15, 2026
+* FinRobot™ Trademark Policy
+* AI4Finance Foundation
+* Effective Date: February 15, 2026
+* Last Updated: December 24, 2026
 
 1. Ownership
 
@@ -18,7 +19,8 @@ software, for example:
 
 3. Prohibited Use
 
-You may NOT:
+Unless expressly authorized under a separate written trademark license agreement with AI4Finance Foundation,
+you may not:
 
 - Use the FinRobot name or logo as part of your product name,
   company name, or service name.
@@ -40,8 +42,13 @@ If you distribute a modified version of FinRobot, you must:
 Acceptable Example:
 "XQuant Platform – built on FinRobot (Apache 2.0)"
 
-Not Acceptable:
+Not Acceptable Without a Written Trademark License:
+
 "FinRobot Pro by XQuant"
+
+This policy governs trademark usage and does not
+modify or restrict the rights granted under the
+Apache License 2.0.
 
 5. Commercial Use
 
@@ -53,6 +60,14 @@ must comply with this policy. Organizations seeking to use the
 FinRobot name or logo in a commercial product, service, or domain
 name may request a written Commercial Trademark License from
 AI4Finance Foundation on fair-market, arm's-length terms.
+
+Any such license is subject to applicable governance
+and conflict-of-interest procedures, appropriate
+quality control requirements, and a separate
+written agreement.
+
+No commercial trademark license is granted by
+this policy alone.
 
 6. Reservation of Rights
 

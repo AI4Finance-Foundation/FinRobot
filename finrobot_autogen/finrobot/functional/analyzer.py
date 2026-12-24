@@ -375,8 +375,8 @@ class ReportAnalysisUtils:
             else 0
         )
 
-        fiftyTwoWeekLow = hist["High"].min()
-        fiftyTwoWeekHigh = hist["Low"].max()
+        fiftyTwoWeekLow = hist["Low"].min()
+        fiftyTwoWeekHigh = hist["High"].max()
 
         # avg_daily_volume_6m = hist['Volume'].mean()
 
@@ -387,6 +387,9 @@ class ReportAnalysisUtils:
         # print(f"Over the past 6 months, the average daily trading volume for {ticker_symbol} was: {avg_daily_volume_6m:.2f}")
         rating, _ = YFinanceUtils.get_analyst_recommendations(ticker_symbol)
         target_price = FMPUtils.get_target_price(ticker_symbol, filing_date)
+        # Both return a message instead of a number when there is no figure
+        market_cap = FMPUtils.get_historical_market_cap(ticker_symbol, filing_date)
+        bvps = FMPUtils.get_historical_bvps(ticker_symbol, filing_date)
         result = {
             "Rating": rating,
             "Target Price": target_price,
@@ -394,14 +397,12 @@ class ReportAnalysisUtils:
                 avg_daily_volume_6m / 1e6
             ),
             f"Closing Price ({info['currency']})": "{:.2f}".format(close_price),
-            f"Market Cap ({info['currency']}mn)": "{:.2f}".format(
-                FMPUtils.get_historical_market_cap(ticker_symbol, filing_date) / 1e6
+            f"Market Cap ({info['currency']}mn)": (
+                "N/A" if isinstance(market_cap, str) else "{:.2f}".format(market_cap / 1e6)
             ),
             f"52 Week Price Range ({info['currency']})": "{:.2f} - {:.2f}".format(
                 fiftyTwoWeekLow, fiftyTwoWeekHigh
             ),
-            f"BVPS ({info['currency']})": "{:.2f}".format(
-                FMPUtils.get_historical_bvps(ticker_symbol, filing_date)
-            ),
+            f"BVPS ({info['currency']})": "N/A" if isinstance(bvps, str) else "{:.2f}".format(bvps),
         }
         return result

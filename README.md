@@ -30,7 +30,6 @@ Our core philosophy is simple: **models reason, software computes, agents orches
 
 FinRobot empowers researchers, developers, and institutions to build intelligent financial applications across **equity research, agentic trading, risk management, investment banking, private equity, and wealth management.**
 
-- 🌐 [FinRobot Official Product](https://finrobot.ai/)
 - 📄 [FinRobot Research Whitepaper on arXiv](https://arxiv.org/abs/2405.14767)
 - 📖 [FinRobot Research & Technical Blueprint](https://ai4finance.org/research/finrobot-open-source-ai-agent.html)
 
@@ -63,9 +62,8 @@ FinRobot evolves alongside the rapid development of AI-agent frameworks. Rather 
 | **V0** | AutoGen | [`finrobot_autogen/`](./finrobot_autogen/) | Educational / reference | The original FinRobot multi-agent architecture for financial applications |
 | **V1** | OpenAI Agents SDK | [`finrobot_equity/`](./finrobot_equity/) | Self-hosted web app | Equity-research agents, financial analysis, valuation, and automated report generation |
 | **V2** | PydanticAI | [`finrobot_desktop/`](./finrobot_desktop/) | **Production** | Structured, type-safe agent workflows for professional equity research |
-| **V3** | DeepSeek-Harness | FinRobot V3 | In development | More autonomy inside the same verification constraints |
 
-All three are open source. **V2 is the production system** — the deterministic compute engine, the provenance guarantees, and the agent orchestration described below all live there. V0 is kept because it is small enough to read and learn from, not because it is the recommended way to run research today.
+V0, V1, and V2 are open-source implementations available in this repository under the Apache License 2.0. **V2 is the production system** — the deterministic compute engine, the provenance guarantees, and the agent orchestration described below all live there. V0 is kept because it is small enough to read and learn from, not because it is the recommended way to run research today.
 
 > **Our philosophy:** FinRobot is not defined by any single agent framework. We continuously adopt, evaluate, and evolve with state-of-the-art agent architectures while keeping the financial domain layer — tools, workflows, deterministic computation, and decision-making capabilities — at the core.
 
@@ -393,6 +391,21 @@ The Smart Scheduler ensures model diversity and selects the most appropriate LLM
   year      = {2024}
 }
 ```
+## Project Governance & Commercial Licensing
+
+FinRobot is an open-source project maintained by the
+AI4Finance Foundation.
+
+Commercial use of the open-source software is permitted
+under the Apache License 2.0.
+
+The FinRobot™ name and logo are governed separately
+by the [Trademark Policy](./TRADEMARK_POLICY.md).
+
+For commercial trademark licensing inquiries,
+please contact contact@ai4finance.org.
+
+See our [Contributing Guidelines](./CONTRIBUTING.md).
 
 ## License
 

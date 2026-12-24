@@ -431,7 +431,7 @@ class NewsIntegrator:
 
 # 增强版新闻获取函数
 def get_enhanced_company_news(ticker: str, api_key: str, days_back: int = 5, 
-                              limit: int = 50) -> Dict[str, Any]:
+                              limit: int = 50, raw_news: Optional[List[Dict]] = None) -> Dict[str, Any]:
     """
     增强版公司新闻获取函数
     
@@ -440,6 +440,7 @@ def get_enhanced_company_news(ticker: str, api_key: str, days_back: int = 5,
         api_key: FMP API密钥
         days_back: 回溯天数
         limit: 最大文章数
+        raw_news: 已获取的新闻列表（如网页新闻回退结果），提供时跳过 FMP 请求
     
     Returns:
         包含分类和分析的新闻数据字典
@@ -456,19 +457,20 @@ def get_enhanced_company_news(ticker: str, api_key: str, days_back: int = 5,
         to_date = end_date.strftime('%Y-%m-%d')
         
         # 获取新闻
-        url = "https://financialmodelingprep.com/api/v3/stock_news"
-        params = {
-            'tickers': ticker,
-            'from': from_date,
-            'to': to_date,
-            'limit': limit,
-            'apikey': api_key
-        }
-        
-        logger.info(f"Fetching enhanced news for {ticker}...")
-        response = requests.get(url, params=params)
-        response.raise_for_status()
-        raw_news = response.json()
+        if raw_news is None:
+            url = "https://financialmodelingprep.com/api/v3/stock_news"
+            params = {
+                'tickers': ticker,
+                'from': from_date,
+                'to': to_date,
+                'limit': limit,
+                'apikey': api_key
+            }
+
+            logger.info(f"Fetching enhanced news for {ticker}...")
+            response = requests.get(url, params=params)
+            response.raise_for_status()
+            raw_news = response.json()
         
         if not raw_news:
             logger.warning(f"No news found for {ticker}")

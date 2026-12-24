@@ -28,6 +28,11 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 # User CRUD
 # =============================================================================
 
+def normalize_email(email: str) -> str:
+    """Normalize an email address for storage and comparison."""
+    return email.strip().lower()
+
+
 def create_user(
     db: Session,
     email: str,
@@ -53,8 +58,13 @@ def create_user(
 
 
 def get_user_by_email(db: Session, email: str) -> Optional[User]:
-    """Get user by email"""
-    return db.query(User).filter(User.email == email).first()
+    """Get user by email (case-insensitive)"""
+    return (
+        db.query(User)
+        .filter(func.lower(User.email) == normalize_email(email))
+        .order_by(User.id)
+        .first()
+    )
 
 
 def get_user_by_id(db: Session, user_id: int) -> Optional[User]:

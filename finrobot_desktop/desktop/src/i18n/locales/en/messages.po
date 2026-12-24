@@ -2845,6 +2845,10 @@ msgid "settings.test.result.connect"
 msgstr "Could not reach the endpoint — check the Base URL"
 
 #. js-lingui-explicit-id
+msgid "settings.test.result.timeout"
+msgstr "The endpoint took too long to respond — the model may still be loading"
+
+#. js-lingui-explicit-id
 msgid "settings.test.result.not_found"
 msgstr "Model not found — check the model id"
 

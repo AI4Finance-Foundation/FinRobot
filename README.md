@@ -10,18 +10,30 @@
 ![](https://img.shields.io/github/issues-pr-raw/AI4Finance-Foundation/finrobot?label=Open+PRs)
 ![](https://img.shields.io/github/issues-pr-closed-raw/AI4Finance-Foundation/finrobot?label=Closed+PRs)
 [![FinRobot Desktop](https://img.shields.io/badge/Desktop-v0.1.0-blue)](https://github.com/AI4Finance-Foundation/FinRobot/releases/tag/desktop-v0.1.0)
+[![AI4Finance-Foundation/FinRobot on GitRanks: repo rank #7,128 · top 0.5%](https://gitranks.com/badge/repo/AI4Finance-Foundation/FinRobot/rank.svg?scheme=violet)](https://gitranks.com/repo/AI4Finance-Foundation/FinRobot)
+[![AI4Finance-Foundation/FinRobot on GitRanks: stars 8,502](https://gitranks.com/badge/repo/AI4Finance-Foundation/FinRobot/stars.svg?scheme=violet)](https://gitranks.com/repo/AI4Finance-Foundation/FinRobot)
+[![AI4Finance-Foundation/FinRobot on GitRanks: starred by ashishpatel26 · +73 top devs](https://gitranks.com/badge/repo/AI4Finance-Foundation/FinRobot/starred-by.svg?scheme=violet)](https://gitranks.com/repo/AI4Finance-Foundation/FinRobot)
+[![AI4Finance-Foundation/FinRobot on GitRanks: gitranks Supernova](https://gitranks.com/badge/repo/AI4Finance-Foundation/FinRobot/tier.svg?scheme=violet)](https://gitranks.com/repo/AI4Finance-Foundation/FinRobot)
 
 <div align="center">
 <img align="center" src=figs/logo_white_background.jpg width="40%"/>
 </div>
+<p align="center">
+  <a href="https://gitranks.com/repo/AI4Finance-Foundation/FinRobot">
+    <img src="https://gitranks.com/badge/repo/AI4Finance-Foundation/FinRobot/stars-card.svg" alt="FinRobot GitHub Stars"/>
+  </a>
+</p>
 
-**FinRobot** is an open-source **agentic AI framework for financial decision intelligence**. It combines foundation models with financial tools, quantitative models, deterministic computation, and multi-agent workflows to build decision-grade financial applications.
+**FinRobot** is an open-source **agentic AI framework and harness for trustworthy financial decision-making**. It integrates foundation models, financial domain knowledge, quantitative models, and deterministic computation into reliable and verifiable agentic workflows.
 
-Its core principle is simple: **models reason, software computes, agents orchestrate, and systems verify.** Models can be replaced; the surrounding financial infrastructure — tools, workflows, validation, provenance, and evaluation — is what makes the system reliable.
+Our core philosophy is simple: **models reason, software computes, agents orchestrate, and systems verify.**
 
-Unlike the single-model paradigm of [**FinGPT**](https://github.com/AI4Finance-Foundation/FinGPT), FinRobot supports end-to-end agentic workflows for **equity research, quantitative trading, risk analysis, investment banking, private equity, wealth management, and other high-stakes financial decisions**.
+FinRobot empowers researchers, developers, and institutions to build intelligent financial applications across **equity research, agentic trading, risk management, investment banking, private equity, and wealth management.**
 
-[Whitepaper on arXiv](https://arxiv.org/abs/2405.14767) · [Official Academic Page](https://ai4finance.org/research/finrobot-open-source-ai-agent.html)
+- 🌐 [FinRobot Official Product](https://finrobot.ai/)
+- 📄 [FinRobot Research Whitepaper on arXiv](https://arxiv.org/abs/2405.14767)
+- 📖 [FinRobot Research & Technical Blueprint](https://ai4finance.org/research/finrobot-open-source-ai-agent.html)
+
 
 ![Visitors](https://api.visitorbadge.io/api/VisitorHit?user=AI4Finance-Foundation&repo=FinRobot&countColor=%23B17A)
 [![Discord](https://dcbadge.limes.pink/api/server/trsr8SXpW5?v=20260320)](https://discord.gg/trsr8SXpW5)

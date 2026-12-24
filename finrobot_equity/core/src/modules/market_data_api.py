@@ -10,6 +10,61 @@ import os
 # Assuming common_utils.py is in the same parent directory (src/modules)
 from .common_utils import get_api_key, load_config 
 
+# FMP retired the /api/v3 and /api/v4 endpoint families for accounts created after
+# 2025-08-31 (they answer 403 "Legacy Endpoint" even with a valid key). Everything
+# here uses the /stable host, where the symbol is a ?symbol= query parameter.
+FMP_BASE_URL = "https://financialmodelingprep.com/stable"
+_FMP_TIMEOUT = 30
+
+# Stable renamed several fields. Downstream code (CSV exports, report builders,
+# financial_data_processor) still reads the legacy names, so each fetched frame
+# also carries the legacy column, copied from its stable counterpart.
+_LEGACY_FIELD_ALIASES = {
+    "calendarYear": "fiscalYear",
+    "priceEarningsRatio": "priceToEarningsRatio",
+    "debtEquityRatio": "debtToEquityRatio",
+    "enterpriseValueOverEBITDA": "evToEBITDA",
+    "netCashUsedForInvestingActivites": "netCashProvidedByInvestingActivities",
+    "netCashUsedProvidedByFinancingActivities": "netCashProvidedByFinancingActivities",
+}
+_LEGACY_PROFILE_ALIASES = {
+    "mktCap": "marketCap",
+    "volAvg": "averageVolume",
+    "lastDiv": "lastDividend",
+    "exchangeShortName": "exchange",
+}
+
+
+def _fmp_get(path: str, api_key: str, **params):
+    """GET an FMP stable endpoint and return the decoded JSON (raises on HTTP errors)."""
+    params["apikey"] = api_key
+    response = requests.get(f"{FMP_BASE_URL}/{path}", params=params, timeout=_FMP_TIMEOUT)
+    response.raise_for_status()
+    return response.json()
+
+
+def _add_legacy_aliases(df: pd.DataFrame) -> pd.DataFrame:
+    """Add legacy-named columns for stable fields that were renamed."""
+    for legacy, stable in _LEGACY_FIELD_ALIASES.items():
+        if legacy not in df.columns and stable in df.columns:
+            df[legacy] = df[stable]
+    return df
+
+
+def _add_legacy_profile_aliases(profile: dict) -> dict:
+    """Add legacy-named keys for stable /profile fields that were renamed."""
+    for legacy, stable in _LEGACY_PROFILE_ALIASES.items():
+        if profile.get(legacy) is None and profile.get(stable) is not None:
+            profile[legacy] = profile[stable]
+    return profile
+
+
+def _statement_frame(data) -> pd.DataFrame:
+    df = _add_legacy_aliases(pd.DataFrame(data))
+    df["date"] = pd.to_datetime(df["date"])
+    df["year"] = df["date"].dt.year
+    return df
+
 def fetch_yfinance_volume(ticker: str, start_date: str, end_date: str) -> pd.DataFrame | None:
     """Fetches historical trading volume data using yfinance."""
     try:
@@ -27,11 +82,8 @@ def fetch_yfinance_volume(ticker: str, start_date: str, end_date: str) -> pd.Dat
 
 def fetch_fmp_enterprise_value(ticker: str, api_key: str, limit: int = 2000) -> pd.DataFrame | None:
     """Fetches historical enterprise value from Financial Modeling Prep API."""
-    url = f"https://financialmodelingprep.com/api/v3/enterprise-value/{ticker}?limit={limit}&apikey={api_key}"
     try:
-        response = requests.get(url)
-        response.raise_for_status()
-        data = response.json()
+        data = _fmp_get("enterprise-values", api_key, symbol=ticker, limit=limit)
         if not data:
             print(f"No EV data returned from FMP for {ticker}.")
             return None
@@ -56,24 +108,14 @@ def get_fmp_ratios_and_key_metrics(ticker: str, api_key: str, period: str = "ann
     ratios_df, key_metrics_df = None, None
     try:
         # Ratios
-        ratios_url = f"https://financialmodelingprep.com/api/v3/ratios/{ticker}?period={period}&limit={limit}&apikey={api_key}"
-        response_ratios = requests.get(ratios_url)
-        response_ratios.raise_for_status()
-        ratios_data = response_ratios.json()
+        ratios_data = _fmp_get("ratios", api_key, symbol=ticker, period=period, limit=limit)
         if ratios_data:
-            ratios_df = pd.DataFrame(ratios_data)
-            ratios_df["date"] = pd.to_datetime(ratios_df["date"])
-            ratios_df["year"] = ratios_df["date"].dt.year
+            ratios_df = _statement_frame(ratios_data)
 
         # Key Metrics
-        key_metrics_url = f"https://financialmodelingprep.com/api/v3/key-metrics/{ticker}?period={period}&limit={limit}&apikey={api_key}"
-        response_key_metrics = requests.get(key_metrics_url)
-        response_key_metrics.raise_for_status()
-        key_metrics_data = response_key_metrics.json()
+        key_metrics_data = _fmp_get("key-metrics", api_key, symbol=ticker, period=period, limit=limit)
         if key_metrics_data:
-            key_metrics_df = pd.DataFrame(key_metrics_data)
-            key_metrics_df["date"] = pd.to_datetime(key_metrics_df["date"])
-            key_metrics_df["year"] = key_metrics_df["date"].dt.year
+            key_metrics_df = _statement_frame(key_metrics_data)
 
     except requests.exceptions.RequestException as e:
         print(f"Error fetching FMP ratios/key metrics for {ticker}: {e}")
@@ -85,17 +127,11 @@ def get_fmp_ratios_and_key_metrics(ticker: str, api_key: str, period: str = "ann
 def get_fmp_income_statement(ticker: str, api_key: str, period: str = "annual", limit: int = 5) -> pd.DataFrame | None:
     """Fetches income statement data from FMP API."""
     try:
-        url = f"https://financialmodelingprep.com/api/v3/income-statement/{ticker}?period={period}&limit={limit}&apikey={api_key}"
-        response = requests.get(url)
-        response.raise_for_status()
-        data = response.json()
+        data = _fmp_get("income-statement", api_key, symbol=ticker, period=period, limit=limit)
         if not data:
             print(f"No income statement data from FMP for {ticker}.")
             return None
-        df = pd.DataFrame(data)
-        df["date"] = pd.to_datetime(df["date"])
-        df["year"] = df["date"].dt.year
-        return df
+        return _statement_frame(data)
     except requests.exceptions.RequestException as e:
         print(f"Error fetching FMP income statement for {ticker}: {e}")
         return None
@@ -106,17 +142,11 @@ def get_fmp_income_statement(ticker: str, api_key: str, period: str = "annual", 
 def get_fmp_balance_sheet(ticker: str, api_key: str, period: str = "annual", limit: int = 5) -> pd.DataFrame | None:
     """Fetches balance sheet data from FMP API."""
     try:
-        url = f"https://financialmodelingprep.com/api/v3/balance-sheet-statement/{ticker}?period={period}&limit={limit}&apikey={api_key}"
-        response = requests.get(url)
-        response.raise_for_status()
-        data = response.json()
+        data = _fmp_get("balance-sheet-statement", api_key, symbol=ticker, period=period, limit=limit)
         if not data:
             print(f"No balance sheet data from FMP for {ticker}.")
             return None
-        df = pd.DataFrame(data)
-        df["date"] = pd.to_datetime(df["date"])
-        df["year"] = df["date"].dt.year
-        return df
+        return _statement_frame(data)
     except requests.exceptions.RequestException as e:
         print(f"Error fetching FMP balance sheet for {ticker}: {e}")
         return None
@@ -127,17 +157,11 @@ def get_fmp_balance_sheet(ticker: str, api_key: str, period: str = "annual", lim
 def get_fmp_cash_flow_statement(ticker: str, api_key: str, period: str = "annual", limit: int = 5) -> pd.DataFrame | None:
     """Fetches cash flow statement data from FMP API."""
     try:
-        url = f"https://financialmodelingprep.com/api/v3/cash-flow-statement/{ticker}?period={period}&limit={limit}&apikey={api_key}"
-        response = requests.get(url)
-        response.raise_for_status()
-        data = response.json()
+        data = _fmp_get("cash-flow-statement", api_key, symbol=ticker, period=period, limit=limit)
         if not data:
             print(f"No cash flow data from FMP for {ticker}.")
             return None
-        df = pd.DataFrame(data)
-        df["date"] = pd.to_datetime(df["date"])
-        df["year"] = df["date"].dt.year
-        return df
+        return _statement_frame(data)
     except requests.exceptions.RequestException as e:
         print(f"Error fetching FMP cash flow for {ticker}: {e}")
         return None
@@ -239,20 +263,14 @@ def project_ebitda_for_peers(df_ebitda_historical: pd.DataFrame, num_projection_
 
 def get_fmp_current_price(ticker: str, api_key: str) -> float | None:
     """Fetches the latest stock price from Financial Modeling Prep API."""
-    url = f"https://financialmodelingprep.com/api/v3/quote-short/{ticker}?apikey={api_key}"
     try:
-        response = requests.get(url)
-        response.raise_for_status()
-        data = response.json()
+        data = _fmp_get("quote-short", api_key, symbol=ticker)
         if data and isinstance(data, list) and len(data) > 0:
             quote_data = data[0]
             if "price" in quote_data and quote_data["price"] is not None:
                 return float(quote_data["price"])
             else:
-                url_full_quote = f"https://financialmodelingprep.com/api/v3/quote/{ticker}?apikey={api_key}"
-                response_full = requests.get(url_full_quote)
-                response_full.raise_for_status()
-                data_full = response_full.json()
+                data_full = _fmp_get("quote", api_key, symbol=ticker)
                 if data_full and isinstance(data_full, list) and len(data_full) > 0:
                     quote_data_full = data_full[0]
                     if "price" in quote_data_full and quote_data_full["price"] is not None:
@@ -305,33 +323,15 @@ def get_analyst_insights(ticker: str, api_key: str = None) -> tuple[str | None, 
     return rating, target_price
 
 def get_fmp_target_price(ticker: str, api_key: str) -> float | None:
-    """Fetches the latest analyst target price from Financial Modeling Prep API v4."""
-    url = f"https://financialmodelingprep.com/api/v4/price-target?symbol={ticker}&apikey={api_key}"
+    """Fetches the analyst consensus target price from FMP (stable /price-target-consensus)."""
     try:
-        response = requests.get(url)
-        response.raise_for_status()
-        data = response.json()
+        data = _fmp_get("price-target-consensus", api_key, symbol=ticker)
         if data and isinstance(data, list) and len(data) > 0:
-            for item in data:
-                try:
-                    item['parsedDate'] = pd.to_datetime(item.get('publishedDate'))
-                except Exception as e:
-                    print(f"Warning: Could not parse publishedDate '{item.get('publishedDate')}' for {ticker}: {e}")
-                    item['parsedDate'] = None
-            
-            valid_data = [item for item in data if item['parsedDate'] is not None]
-            
-            if not valid_data:
-                print(f"No valid published dates found in FMP target price data for {ticker}.")
-                return None
-
-            latest_target_info = sorted(valid_data, key=lambda x: x['parsedDate'], reverse=True)[0]
-            
-            if "priceTarget" in latest_target_info and latest_target_info["priceTarget"] is not None:
-                return float(latest_target_info["priceTarget"])
-            else:
-                print(f"Price target not found in the latest FMP data for {ticker}. Data: {latest_target_info}")
-                return None
+            consensus = data[0].get("targetConsensus")
+            if consensus is not None:
+                return float(consensus)
+            print(f"Consensus price target not found in FMP data for {ticker}. Data: {data[0]}")
+            return None
         else:
             print(f"No target price data or unexpected format returned from FMP for {ticker}. Response: {data}")
             return None
@@ -343,18 +343,17 @@ def get_fmp_target_price(ticker: str, api_key: str) -> float | None:
         return None
 
 def get_fmp_analyst_rating(ticker: str, api_key: str) -> str | None:
-    """Fetches the latest analyst rating (e.g., Buy, Hold, Sell) from Financial Modeling Prep API v4."""
-    url = f"https://financialmodelingprep.com/api/v4/upgrades-downgrades?symbol={ticker}&apikey={api_key}"
+    """Fetches the latest analyst rating (e.g., Buy, Hold, Sell) from FMP (stable /grades)."""
     try:
-        response = requests.get(url)
-        response.raise_for_status()
-        data = response.json()
+        data = _fmp_get("grades", api_key, symbol=ticker)
         if data and isinstance(data, list) and len(data) > 0:
             for item in data:
+                # stable /grades dates each row as "date" (legacy v4 used "publishedDate")
+                raw_date = item.get('date') or item.get('publishedDate')
                 try:
-                    item['parsedDate'] = pd.to_datetime(item.get('publishedDate'))
+                    item['parsedDate'] = pd.to_datetime(raw_date)
                 except Exception as e:
-                    print(f"Warning: Could not parse publishedDate '{item.get('publishedDate')}' for {ticker}: {e}")
+                    print(f"Warning: Could not parse grade date '{raw_date}' for {ticker}: {e}")
                     item['parsedDate'] = None
             
             valid_data = [item for item in data if item['parsedDate'] is not None]
@@ -385,13 +384,10 @@ def get_fmp_analyst_rating(ticker: str, api_key: str) -> str | None:
 
 def get_fmp_company_profile(ticker: str, api_key: str) -> dict | None:
     """Fetches comprehensive company profile data from FMP API."""
-    url = f"https://financialmodelingprep.com/api/v3/profile/{ticker}?apikey={api_key}"
     try:
-        response = requests.get(url)
-        response.raise_for_status()
-        data = response.json()
+        data = _fmp_get("profile", api_key, symbol=ticker)
         if data and isinstance(data, list) and len(data) > 0:
-            return data[0]  # Profile returns a list with one item
+            return _add_legacy_profile_aliases(data[0])  # Profile returns a list with one item
         else:
             print(f"No profile data returned for {ticker}")
             return None
@@ -404,11 +400,8 @@ def get_fmp_company_profile(ticker: str, api_key: str) -> dict | None:
 
 def get_fmp_market_cap(ticker: str, api_key: str) -> float | None:
     """Fetches current market capitalization from FMP API."""
-    url = f"https://financialmodelingprep.com/api/v3/market-capitalization/{ticker}?apikey={api_key}"
     try:
-        response = requests.get(url)
-        response.raise_for_status()
-        data = response.json()
+        data = _fmp_get("market-capitalization", api_key, symbol=ticker)
         if data and isinstance(data, list) and len(data) > 0:
             market_cap = data[0].get('marketCap')
             return float(market_cap) if market_cap else None
@@ -472,10 +465,7 @@ def get_comprehensive_company_metrics(ticker: str, api_key: str) -> dict:
     
     # 4. Get detailed quote data (volume, 52w range, shares outstanding)
     try:
-        quote_url = f"https://financialmodelingprep.com/api/v3/quote/{ticker}?apikey={api_key}"
-        response = requests.get(quote_url)
-        response.raise_for_status()
-        quote_data = response.json()
+        quote_data = _fmp_get("quote", api_key, symbol=ticker)
         if quote_data and isinstance(quote_data, list) and len(quote_data) > 0:
             quote = quote_data[0]
             # Volume
@@ -494,6 +484,15 @@ def get_comprehensive_company_metrics(ticker: str, api_key: str) -> dict:
                 metrics['shares_outstanding'] = float(shares_out)
     except Exception as e:
         print(f"Warning: Could not fetch quote data: {e}")
+
+    # Stable /quote no longer carries sharesOutstanding; /shares-float does.
+    if metrics['shares_outstanding'] is None:
+        try:
+            float_data = _fmp_get("shares-float", api_key, symbol=ticker)
+            if float_data and isinstance(float_data, list) and float_data[0].get('outstandingShares'):
+                metrics['shares_outstanding'] = float(float_data[0]['outstandingShares'])
+        except Exception as e:
+            print(f"Warning: Could not fetch shares float data: {e}")
     
     # 5. Get financial ratios
     try:
@@ -516,6 +515,9 @@ def get_comprehensive_company_metrics(ticker: str, api_key: str) -> dict:
                 metrics['fwd_pe'] = latest_key_metrics['peRatio']
             if latest_key_metrics.get('pbRatio'):
                 metrics['pb_ratio'] = latest_key_metrics['pbRatio']
+            # Stable reports returnOnEquity under key-metrics rather than ratios
+            if metrics['roe'] is None and latest_key_metrics.get('returnOnEquity'):
+                metrics['roe'] = latest_key_metrics['returnOnEquity'] * 100
     except Exception as e:
         print(f"Warning: Could not fetch financial ratios: {e}")
     
@@ -559,10 +561,11 @@ def get_technical_indicators(ticker: str, api_key: str) -> dict:
     }
     try:
         import numpy as np
-        url = f"https://financialmodelingprep.com/api/v3/historical-price-full/{ticker}?timeseries=250&apikey={api_key}"
-        resp = requests.get(url, timeout=15)
-        data = resp.json()
-        prices = data.get('historical', [])
+        # ~250 trading days; stable has no timeseries= param, so bound by date instead
+        from_date = (datetime.date.today() - datetime.timedelta(days=370)).isoformat()
+        data = _fmp_get("historical-price-eod/full", api_key, symbol=ticker, **{"from": from_date})
+        # stable returns a bare array (legacy v3 wrapped it as {"historical": [...]})
+        prices = data.get('historical', []) if isinstance(data, dict) else (data or [])
         if len(prices) < 50:
             return result
 
@@ -686,19 +689,11 @@ def get_company_news(ticker: str, api_key: str, days_back: int = 5, limit: int =
         to_date = end_date.strftime('%Y-%m-%d')
         
         # FMP Stock News API endpoint
-        url = f"https://financialmodelingprep.com/api/v3/stock_news"
-        params = {
-            'tickers': ticker,
-            'from': from_date,
-            'to': to_date,
-            'limit': limit,
-            'apikey': api_key
-        }
-        
         print(f"Fetching news for {ticker} from {from_date} to {to_date}...")
-        response = requests.get(url, params=params)
-        response.raise_for_status()
-        data = response.json()
+        data = _fmp_get(
+            "news/stock", api_key,
+            symbols=ticker, limit=limit, **{"from": from_date, "to": to_date},
+        )
         
         if not data:
             print(f"No news data returned from FMP for {ticker}.")

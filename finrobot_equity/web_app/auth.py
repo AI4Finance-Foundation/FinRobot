@@ -44,7 +44,7 @@ DEFAULT_ADMIN_EMAIL = "admin@finrobot.com"
 def get_admin_emails() -> list[str]:
     """Return normalized admin email addresses from FINROBOT_ADMIN_EMAILS."""
     raw = os.getenv("FINROBOT_ADMIN_EMAILS", DEFAULT_ADMIN_EMAIL)
-    return [email.strip().lower() for email in raw.split(",") if email.strip()]
+    return [crud.normalize_email(email) for email in raw.split(",") if email.strip()]
 
 
 def is_admin(user) -> bool:
@@ -52,7 +52,7 @@ def is_admin(user) -> bool:
     if user is None:
         return False
     email = user.get("email") if isinstance(user, dict) else getattr(user, "email", None)
-    return bool(email) and email.strip().lower() in get_admin_emails()
+    return bool(email) and crud.normalize_email(email) in get_admin_emails()
 
 
 def require_auth(request: Request) -> Dict:
@@ -102,6 +102,7 @@ def delete_user_session(session_id: str) -> bool:
 
 def authenticate_user(email: str, password: str) -> Optional[User]:
     """Authenticate user with email and password"""
+    email = crud.normalize_email(email)
     db = SessionLocal()
     try:
         user = crud.get_user_by_email(db, email)
@@ -125,6 +126,7 @@ def register_user(
     name: str
 ) -> Optional[User]:
     """Register a new user"""
+    email = crud.normalize_email(email)
     db = SessionLocal()
     try:
         # Check if user exists
@@ -154,7 +156,7 @@ def get_or_create_github_user(
     db = SessionLocal()
     try:
         # Use github: prefix for OAuth users
-        github_email = f"github:{email}"
+        github_email = f"github:{crud.normalize_email(email)}"
         
         user = crud.get_user_by_email(db, github_email)
         if not user:
@@ -206,7 +208,7 @@ def init_default_admin():
     try:
         stats = crud.get_user_stats(db)
         if stats["total_users"] == 0:
-            admin_email = os.getenv("FINROBOT_ADMIN_EMAIL", "admin@finrobot.com")
+            admin_email = crud.normalize_email(os.getenv("FINROBOT_ADMIN_EMAIL", "admin@finrobot.com"))
             admin_password = os.getenv("FINROBOT_ADMIN_PASSWORD", secrets.token_urlsafe(12))
             crud.create_user(
                 db=db,

@@ -8,12 +8,15 @@ def instruction_trigger(sender):
 
 
 def instruction_message(recipient, messages, sender, config):
-    # Extract the path to the instruction text file from the last message
+    # Extract the paths to the instruction text files from the last message. There is
+    # one per line when the replies of parallel tool calls are joined together.
     full_order = recipient.chat_messages_for_summary(sender)[-1]["content"]
-    txt_path = full_order.replace("instruction & resources saved to ", "").strip()
-    with open(txt_path, "r") as f:
-        instruction = f.read() + "\n\nReply TERMINATE at the end of your response."
-    return instruction
+    txt_paths = re.findall(r"instruction & resources saved to(.*)", full_order)
+    instructions = []
+    for txt_path in dict.fromkeys(path.strip() for path in txt_paths):
+        with open(txt_path, "r") as f:
+            instructions.append(f.read())
+    return "\n\n".join(instructions) + "\n\nReply TERMINATE at the end of your response."
 
 
 def order_trigger(sender, name, pattern):

@@ -358,6 +358,7 @@ class AnalysisRequest(BaseModel):
     enable_sensitivity_analysis: bool = True
     enable_catalyst_analysis: bool = True
     enable_enhanced_news: bool = True
+    enable_web_news_fallback: bool = False
     enable_enhanced_charts: bool = True
     enable_valuation_analysis: bool = True
 
@@ -445,6 +446,8 @@ def execute_analysis_pipeline(task_id: str, req: AnalysisRequest):
         cmd_analysis.append("--enable-catalyst-analysis")
     if req.enable_enhanced_news:
         cmd_analysis.append("--enable-enhanced-news")
+    if req.enable_web_news_fallback:
+        cmd_analysis.append("--enable-web-news-fallback")
         
     cmd_analysis.extend(["--config-file", config_file])
 

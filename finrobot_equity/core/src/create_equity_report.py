@@ -34,7 +34,7 @@ from modules.text_generator_agents import generate_text_section
 
 # 新增模块导入
 from modules.enhanced_chart_generator import EnhancedChartGenerator, ChartConfig
-from modules.valuation_engine import ValuationEngine
+from modules.valuation_engine import ValuationEngine, prepare_valuation_inputs
 from modules.report_structure import ReportStructureManager
 from modules.enhanced_text_generator import EnhancedTextGenerator
 
@@ -409,8 +409,8 @@ def main():
                     _implied_shares = (_mktcap_b * 1e9) / _price
                     if _implied_shares < 1e7 or _implied_shares > 1e11:
                         print(f"  ⚠️  Market cap (${_mktcap_b:.2f}B) may be inconsistent with share price (${_price:.2f})")
-                    else:
-                        auto_fetched_metrics.setdefault('shares_outstanding', _implied_shares)
+                    elif not auto_fetched_metrics.get('shares_outstanding'):
+                        auto_fetched_metrics['shares_outstanding'] = _implied_shares
             except Exception:
                 pass
         except Exception as e:
@@ -753,17 +753,16 @@ def main():
     if args.enable_valuation_analysis:
         print("Performing valuation analysis...")
         try:
-            # Prepare financial data for valuation engine
-            financial_data_for_valuation = {
-                'analysis': analysis_df,
-                'current_price': float(share_price.replace('$', '').replace(',', '')) if isinstance(share_price, str) else share_price,
-                'shares_outstanding': auto_fetched_metrics.get('shares_outstanding', 1e9)
-            }
-
-            # Prepare peer data if available
-            peer_data_for_valuation = {}
-            if peer_ev_ebitda_df is not None and not peer_ev_ebitda_df.empty:
-                peer_data_for_valuation['ev_ebitda'] = peer_ev_ebitda_df
+            # Prepare financial and peer data for valuation engine
+            analysis_dir = os.path.dirname(os.path.abspath(args.analysis_csv)) if args.analysis_csv else None
+            financial_data_for_valuation, peer_data_for_valuation = prepare_valuation_inputs(
+                analysis_df=analysis_df,
+                share_price=share_price,
+                auto_fetched_metrics=auto_fetched_metrics,
+                peer_ev_ebitda_df=peer_ev_ebitda_df,
+                analysis_dir=analysis_dir,
+                company_ticker=args.company_ticker,
+            )
 
             valuation_engine = ValuationEngine(financial_data_for_valuation, peer_data_for_valuation)
 

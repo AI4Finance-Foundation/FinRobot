@@ -5,6 +5,8 @@ import os
 import re as _re
 import pandas as pd
 
+from .valuation_engine import format_valuation_assumptions
+
 
 def _auto_bold_key_data(text: str) -> str:
     """自动加粗关键金融数据。"""
@@ -644,13 +646,7 @@ def format_valuation_breakdown_html(valuation_data: dict) -> str:
         low = f"${m['low_estimate']:.2f}"
         high = f"${m['high_estimate']:.2f}"
         weight = f"{m['confidence'] * 100:.0f}%"
-        parts = []
-        for k, v in list(m.get('assumptions', {}).items())[:3]:
-            if isinstance(v, float):
-                parts.append(f"{k}: {v * 100:.1f}%" if v < 1 else f"{k}: {v:.1f}")
-            else:
-                parts.append(f"{k}: {v}")
-        assumptions_str = "; ".join(parts) if parts else "-"
+        assumptions_str = format_valuation_assumptions(m.get('assumptions', {}))
 
         html += (f'<tr><td style="font-weight:600; text-align:left;">{m["method"]}</td>'
                  f'<td style="font-weight:600; color:#002855;">{target}</td>'

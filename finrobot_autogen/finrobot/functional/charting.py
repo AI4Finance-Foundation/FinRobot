@@ -4,7 +4,6 @@ import pandas as pd
 
 from matplotlib import pyplot as plt
 from typing import Annotated, List, Tuple
-from pandas import DateOffset
 from datetime import datetime, timedelta
 
 from ..data_source.yfinance_utils import YFinanceUtils
@@ -87,25 +86,32 @@ class ReportChartUtils:
         def fetch_stock_data(ticker):
             start = (filing_date - timedelta(days=365)).strftime("%Y-%m-%d")
             end = filing_date.strftime("%Y-%m-%d")
-            historical_data = YFinanceUtils.get_stock_data(ticker, start, end)
-            # hist = stock.history(period=period)
-            return historical_data["Close"]
+            history = YFinanceUtils.get_stock_data(ticker, start, end)
+            if history.empty:
+                return pd.Series(dtype=float, index=pd.DatetimeIndex([]))
+            close = history["Close"].copy()
+            # Daily bars are labelled by exchange date, not by a common UTC instant.
+            close.index = pd.DatetimeIndex(close.index).tz_localize(None).normalize()
+            return close[~close.index.duplicated(keep="last")]
 
-        target_close = fetch_stock_data(ticker_symbol)
-        sp500_close = fetch_stock_data("^GSPC")
-        info = YFinanceUtils.get_stock_info(ticker_symbol)
-
-        # 计算变化率
-        company_change = (
-            (target_close - target_close.iloc[0]) / target_close.iloc[0] * 100
+        closes = pd.concat(
+            {
+                "stock": fetch_stock_data(ticker_symbol),
+                "benchmark": fetch_stock_data("^GSPC"),
+            },
+            axis=1,
+            join="inner",
         )
-        sp500_change = (sp500_close - sp500_close.iloc[0]) / sp500_close.iloc[0] * 100
+        closes = closes.dropna().sort_index()
+        if len(closes) < 2:
+            raise ValueError(
+                "Share performance requires at least two common trading dates."
+            )
 
-        # 计算额外的日期点
-        start_date = company_change.index.min()
-        four_months = start_date + DateOffset(months=4)
-        eight_months = start_date + DateOffset(months=8)
-        end_date = company_change.index.max()
+        changes = (closes / closes.iloc[0] - 1) * 100
+        company_change = changes["stock"]
+        sp500_change = changes["benchmark"]
+        info = YFinanceUtils.get_stock_info(ticker_symbol)
 
         # 准备绘图
         plt.rcParams.update({"font.size": 20})  # 调整为更大的字体大小
@@ -121,20 +127,15 @@ class ReportChartUtils:
         )
 
         # 设置标题和标签
-        plt.title(f'{info["shortName"]} vs S&P 500 - Change % Over the Past Year')
+        plt.title(f'{info["shortName"]} vs S&P 500 - Change %')
         plt.xlabel("Date")
         plt.ylabel("Change %")
 
-        # 设置x轴刻度标签
-        plt.xticks(
-            [start_date, four_months, eight_months, end_date],
-            [
-                start_date.strftime("%Y-%m"),
-                four_months.strftime("%Y-%m"),
-                eight_months.strftime("%Y-%m"),
-                end_date.strftime("%Y-%m"),
-            ],
+        # A recent listing can have much less than a year of history.
+        ticks = pd.date_range(
+            closes.index[0], closes.index[-1], periods=min(4, len(closes))
         )
+        plt.xticks(ticks, ticks.strftime("%Y-%m-%d"))
 
         plt.legend()
         plt.grid(True)

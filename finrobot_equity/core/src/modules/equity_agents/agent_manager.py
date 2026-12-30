@@ -58,6 +58,7 @@ class EquityResearchAgentManager:
                 prompt += f"### Article {i}\n"
                 prompt += f"**Title:** {article.get('title', 'N/A')}\n"
                 prompt += f"**Date:** {article.get('publishedDate', 'N/A')}\n"
+                prompt += f"**Source:** {article.get('site') or 'Unknown source'}\n"
                 prompt += f"**Summary:** {article.get('text', 'N/A')}\n\n"
         
         return prompt

@@ -9,7 +9,7 @@ NEWS_SUMMARY_PROMPT = (
     
     "[INPUT DATA]\n"
     "• Company name and stock ticker.\n"
-    "• Collection of recent news articles including titles, publication dates, and article text.\n\n"
+    "• Collection of recent news articles including titles, publication dates, article text, and the publishing source outlet.\n\n"
     
     "[ANALYSIS TASKS]\n\n"
     "1. **News Categorization:** Group news items by theme:\n"
@@ -39,9 +39,11 @@ NEWS_SUMMARY_PROMPT = (
     "    • Brief description (1-2 sentences)\n"
     "    • Investment implication\n\n"
     "III. **Market Sentiment:** A concluding paragraph assessing overall news sentiment and potential impact on near-term stock performance.\n\n"
+    "Every claim must name the source outlet supplied for that news item (for example, 'According to Reuters, ...'). "
+    "Keep what the outlet reports distinct from independently verified facts.\n\n"
     
     "Focus on investment-relevant information. Ignore minor news items, routine announcements, or articles that don't materially "
-    "impact the investment case. Be objective and balanced in your assessment."
+    "impact the investment case. Be objective and balanced in your assessment.\n\n"
 
     "FORMATTING RULES:\n"
     "- Use plain text only - no markdown symbols\n"

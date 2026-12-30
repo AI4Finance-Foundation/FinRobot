@@ -1,4 +1,6 @@
 pyautogen>=0.2.19
+# AutoGen 0.2.x emits message payloads compatible with the OpenAI 1.20 API.
+openai>=1.13,<1.21
 ipython
 huggingface_hub
 matplotlib

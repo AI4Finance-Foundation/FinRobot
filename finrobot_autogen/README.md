@@ -82,6 +82,21 @@ cd /path/to/FinRobot      # repo root
 pip install -e .
 ```
 
+The AutoGen package currently supports Python 3.10 and 3.11. Python 3.12 is
+rejected by the package metadata because this legacy dependency set has not
+been validated there. In Jupyter, install into the active kernel's interpreter
+and select that environment as the notebook kernel:
+
+```bash
+python -m pip install -e .
+python -m pip install ipykernel
+python -m ipykernel install --user --name finrobot --display-name "Python (FinRobot)"
+```
+
+For the `autogen` import, install the `pyautogen` distribution (the import
+namespace and distribution name are different). Running `pip` from another
+environment does not make the package available to the current notebook.
+
 Or from PyPI:
 
 ```bash

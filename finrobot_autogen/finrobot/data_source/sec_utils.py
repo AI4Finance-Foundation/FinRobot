@@ -16,8 +16,10 @@ def init_sec_api(func):
     def wrapper(*args, **kwargs):
         global extractor_api, query_api, render_api
         if os.environ.get("SEC_API_KEY") is None:
-            print("Please set the environment variable SEC_API_KEY to use sec_api.")
-            return None
+            raise RuntimeError(
+                "SEC_API_KEY is not configured. Add it to the environment or "
+                "finrobot_autogen/config_api_keys before calling SEC tools."
+            )
         else:
             extractor_api = ExtractorApi(os.environ["SEC_API_KEY"])
             query_api = QueryApi(os.environ["SEC_API_KEY"])

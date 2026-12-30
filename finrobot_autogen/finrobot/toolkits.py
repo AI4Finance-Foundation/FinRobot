@@ -6,15 +6,24 @@ from typing import List, Callable
 from functools import wraps
 from pandas import DataFrame
 
+MAX_TOOL_OUTPUT_CHARS = 12_000
+
 
 def stringify_output(func):
+    """Keep tool results readable and bounded before adding them to chat history."""
     @wraps(func)
     def wrapper(*args, **kwargs):
         result = func(*args, **kwargs)
         if isinstance(result, DataFrame):
-            return result.to_string()
+            text = result.to_string()
         else:
-            return str(result)
+            text = str(result)
+        if len(text) > MAX_TOOL_OUTPUT_CHARS:
+            text = (
+                text[:MAX_TOOL_OUTPUT_CHARS]
+                + "\n[Tool output truncated; use the saved file for the full result.]"
+            )
+        return text
 
     return wrapper
 

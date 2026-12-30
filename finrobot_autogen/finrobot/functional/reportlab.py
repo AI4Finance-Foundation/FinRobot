@@ -75,7 +75,8 @@ class ReportLabUtils:
                 if os.path.isdir(save_path)
                 else save_path
             )
-            os.makedirs(os.path.dirname(pdf_path), exist_ok=True)
+            output_dir = os.path.dirname(os.path.abspath(pdf_path))
+            os.makedirs(output_dir, exist_ok=True)
             doc = SimpleDocTemplate(pdf_path, pagesize=pagesizes.A4)
         
 
@@ -186,7 +187,11 @@ class ReportLabUtils:
                 ]
             )
 
-            name = YFinanceUtils.get_stock_info(ticker_symbol)["shortName"]
+            try:
+                stock_info = YFinanceUtils.get_stock_info(ticker_symbol) or {}
+            except Exception:
+                stock_info = {}
+            name = stock_info.get("shortName") or ticker_symbol
 
             # 准备左栏和右栏内容
             content = []
@@ -209,14 +214,22 @@ class ReportLabUtils:
             content.append(Paragraph(operating_results, custom_style))
 
             # content.append(Paragraph("Summarization", subtitle_style))
-            df = FMPUtils.get_financial_metrics(ticker_symbol, years=5)
-            df.reset_index(inplace=True)
-            currency = YFinanceUtils.get_stock_info(ticker_symbol)["currency"]
-            df.rename(columns={"index": f"FY ({currency} mn)"}, inplace=True)
-            table_data = [["Financial Metrics"]]
-            table_data += [df.columns.to_list()] + df.values.tolist()
+            try:
+                df = FMPUtils.get_financial_metrics(ticker_symbol, years=5)
+            except Exception:
+                df = None
+            currency = stock_info.get("currency", "N/A")
+            if df is not None and not df.empty:
+                df = df.copy().reset_index()
+                df.rename(columns={"index": f"FY ({currency} mn)"}, inplace=True)
+                metrics_rows = [df.columns.to_list()] + df.values.tolist()
+                metric_columns = max(df.shape[1], 1)
+            else:
+                metrics_rows = [[f"FY ({currency} mn)"], ["Financial metrics unavailable"]]
+                metric_columns = 1
+            table_data = [["Financial Metrics"]] + metrics_rows
 
-            col_widths = [(left_column_width - margin * 4) / df.shape[1]] * df.shape[1]
+            col_widths = [(left_column_width - margin * 4) / metric_columns] * metric_columns
             table = Table(table_data, colWidths=col_widths)
             table.setStyle(table_style2)
             content.append(table)
@@ -253,7 +266,10 @@ class ReportLabUtils:
 
             # content.append(Paragraph("", custom_style))
             content.append(Spacer(1, 0.15 * inch))
-            key_data = ReportAnalysisUtils.get_key_data(ticker_symbol, filing_date)
+            try:
+                key_data = ReportAnalysisUtils.get_key_data(ticker_symbol, filing_date)
+            except Exception:
+                key_data = {"Data availability": "Some market data could not be retrieved."}
             # 表格数据
             data = [["Key data", ""]]
             data += [[k, v] for k, v in key_data.items()]
@@ -274,7 +290,12 @@ class ReportLabUtils:
             plot_path = share_performance_image_path
             width = right_column_width
             height = width // 2
-            content.append(Image(plot_path, width=width, height=height))
+            if plot_path and os.path.isfile(plot_path):
+                content.append(Image(plot_path, width=width, height=height))
+            else:
+                content.append(
+                    Paragraph("Share performance chart unavailable.", custom_style)
+                )
 
             # 历史PE和EPS
             data = [["PE & EPS"]]
@@ -286,7 +307,12 @@ class ReportLabUtils:
             plot_path = pe_eps_performance_image_path
             width = right_column_width
             height = width // 2
-            content.append(Image(plot_path, width=width, height=height))
+            if plot_path and os.path.isfile(plot_path):
+                content.append(Image(plot_path, width=width, height=height))
+            else:
+                content.append(
+                    Paragraph("PE &amp; EPS chart unavailable.", custom_style)
+                )
 
             # # 开始新的一页
             content.append(NextPageTemplate("OneCol"))
@@ -391,7 +417,7 @@ class ReportLabUtils:
             # 构建PDF文档
             doc.build(content)
 
-            return "Annual report generated successfully."
+            return f"Annual report generated successfully: {os.path.abspath(pdf_path)}"
 
         except Exception:
             return traceback.format_exc()

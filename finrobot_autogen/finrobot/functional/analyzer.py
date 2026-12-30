@@ -14,7 +14,7 @@ def combine_prompt(instruction, resource, table_str=None):
 
 
 def save_to_file(data: str, file_path: str):
-    os.makedirs(os.path.dirname(file_path), exist_ok=True)
+    os.makedirs(os.path.dirname(file_path) or ".", exist_ok=True)
     with open(file_path, "w") as f:
         f.write(data)
 

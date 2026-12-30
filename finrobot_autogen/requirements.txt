@@ -1,4 +1,6 @@
-pyautogen>=0.2.19
+pyautogen==0.2.19
+httpx==0.27.2
+openai==1.20.0
 ipython
 huggingface_hub
 matplotlib
@@ -15,7 +17,7 @@ numpy
 pandas
 pyPDF2
 reportlab
-pyautogen[retrievechat]
+pyautogen[retrievechat]==0.2.19
 
 # packaging
 setuptools>=41.4.0

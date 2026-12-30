@@ -82,6 +82,13 @@ cd /path/to/FinRobot      # repo root
 pip install -e .
 ```
 
+V0 notebooks use the AutoGen 0.2 package family. Keep the dependency versions
+from `finrobot_autogen/requirements.txt` together; mixing `pyautogen` 0.2 with
+the newer `autogen-agentchat`/AG2 packages can produce an `autogen` namespace
+that is missing `agentchat` or optional contrib modules. To repair an existing
+environment, reinstall the pinned V0 stack with `python -m pip install -e .`
+and restart the notebook kernel.
+
 Or from PyPI:
 
 ```bash
@@ -124,6 +131,21 @@ cp config_api_keys_sample config_api_keys
 ```
 
 Load them into the environment with `finrobot.utils.register_keys_from_json("config_api_keys")`. Only fill in the keys for the data sources you actually use — the others can stay as placeholders.
+
+- `FINNHUB_API_KEY` enables Finnhub quotes, company news, and basic financials.
+- `FMP_API_KEY` enables financial statements, ratios, historical metrics, and SEC filing links.
+- `SEC_API_KEY` enables SEC filing section extraction and filing downloads.
+- `REDDIT_CLIENT_ID` and `REDDIT_CLIENT_SECRET` enable Reddit data.
+- `TWITTER_BEARER_TOKEN` enables the optional Twitter/FinNLP paths.
+
+You can use `YFinanceUtils` for the quote, history, statements, dividends, and
+recommendations it provides without a Finnhub key. It does not replace FMP or
+SEC credentials for historical filing metrics or SEC filing extraction.
+
+For the Ollama function-call notebook, the OpenAI-compatible API base URL is
+normally `http://127.0.0.1:11434/v1` (Ollama's default port), and the config
+entry needs a non-empty placeholder `api_key` such as `ollama`. Make sure the
+model named in the config has been pulled locally before starting the chat.
 
 Both `OAI_CONFIG_LIST` and `config_api_keys` are gitignored. The `*_sample` files are the ones under version control; never commit the filled-in copies.
 

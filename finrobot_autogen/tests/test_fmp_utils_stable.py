@@ -73,7 +73,7 @@ def fmp(monkeypatch):
         calls.append((path, dict(params or {})))
         if path == "sec-filings-search/symbol":
             return _Resp(SEC_PAGE if params["from"].startswith("2025") or params["to"].startswith("2025") else [])
-        return _Resp(PAYLOADS[path])
+        return _Resp(PAYLOADS[path][: params.get("limit")])
 
     monkeypatch.setattr(fmp_utils.requests, "get", fake_get)
     return calls
@@ -130,10 +130,48 @@ def test_financial_metrics_use_stable_field_names(fmp):
     assert len(fmp) == 3, "each endpoint fetched once, not once per year"
 
 
+def test_revenue_growth_compares_with_previous_fiscal_year(fmp):
+    df = FMPUtils.get_financial_metrics("AAPL", years=3)
+    # 2025: (400 - 380) / 380, 2024: (380 - 370) / 370, 2023 has no earlier year to compare with
+    assert list(df.loc["Revenue Growth"]) == ["N/A", "2.7%", "5.3%"]
+
+
+def test_bvps_ignores_fiscal_years_ending_after_the_date(fmp):
+    # 2025-09-27 is closer, but it had not ended yet on 2025-08-01
+    assert FMPUtils.get_historical_bvps("AAPL", "2025-08-01") == 5.0
+
+
+def test_bvps_without_any_earlier_fiscal_year(fmp):
+    assert FMPUtils.get_historical_bvps("AAPL", "2020-01-01") == "No BVPS data on or before 2020-01-01"
+
+
 def test_competitor_revenue_growth_formula(fmp):
     out = FMPUtils.get_competitor_financial_metrics("AAPL", [], years=2)
     df = out["AAPL"]
-    # (380 - 400) / 400 = -5.0%
-    assert df.loc[1, "Revenue Growth"] == "-5.0%"
+    # row 0 is the latest year: (400 - 380) / 380 = 5.3%
+    assert df.loc[0, "Revenue Growth"] == "5.3%"
+    assert df.loc[1, "Revenue Growth"] is None
     assert df.loc[0, "EV/EBITDA"] == 20.0
     assert df.loc[0, "ROIC"] == "50.0%"
+
+
+@pytest.mark.parametrize(
+    "previous_year, previous_revenue, expected",
+    [(2024, 100, "20.0%"), (2023, 100, "N/A"), (2024, 0, "N/A"), (2024, None, "N/A")],
+)
+def test_revenue_growth_needs_a_usable_previous_year(previous_year, previous_revenue, expected):
+    rows = [
+        {"date": "2025-12-31", "fiscalYear": "2025", "revenue": 120},
+        {"date": f"{previous_year}-12-31", "fiscalYear": str(previous_year), "revenue": previous_revenue},
+    ]
+    assert fmp_utils._revenue_growth(rows, 0, missing="N/A") == expected
+
+
+def test_revenue_growth_without_current_revenue():
+    rows = [{"fiscalYear": "2025", "revenue": None}, {"fiscalYear": "2024", "revenue": 100}]
+    assert fmp_utils._revenue_growth(rows, 0, missing=None) is None
+
+
+def test_revenue_growth_without_fiscal_year_labels():
+    rows = [{"date": "2025-12-31", "revenue": 120}, {"date": "2023-12-31", "revenue": 100}]
+    assert fmp_utils._revenue_growth(rows, 0, missing="N/A") == "20.0%"

@@ -14,7 +14,7 @@ def combine_prompt(instruction, resource, table_str=None):
 
 
 def save_to_file(data: str, file_path: str):
-    os.makedirs(os.path.dirname(file_path), exist_ok=True)
+    os.makedirs(os.path.dirname(file_path) or ".", exist_ok=True)
     with open(file_path, "w") as f:
         f.write(data)
 
@@ -422,13 +422,15 @@ class ReportAnalysisUtils:
                 f"{close_price:.2f}" if close_price is not None else "N/A"
             ),
             f"Market Cap ({currency}mn)": (
-                f"{market_cap / 1e6:.2f}" if market_cap is not None else "N/A"
+                f"{market_cap / 1e6:.2f}"
+                if isinstance(market_cap, (int, float))
+                else "N/A"
             ),
             f"52 Week Price Range ({currency})": (
                 f"{fiftyTwoWeekLow:.2f} - {fiftyTwoWeekHigh:.2f}"
                 if fiftyTwoWeekLow is not None and fiftyTwoWeekHigh is not None
                 else "N/A"
             ),
-            f"BVPS ({currency})": f"{bvps:.2f}" if bvps is not None else "N/A",
+            f"BVPS ({currency})": f"{bvps:.2f}" if isinstance(bvps, (int, float)) else "N/A",
         }
         return result

@@ -3,6 +3,7 @@
 
 import os
 import sys
+from datetime import date, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -12,13 +13,17 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from modules.news_fallback import MAX_TEXT_CHARS, company_news_from_webrouter
 from modules.news_integrator import get_enhanced_company_news
 
+# Yesterday, so the article stays inside the 5-day window that
+# get_enhanced_company_news applies, whatever day the tests run.
+RECENT = (date.today() - timedelta(days=1)).isoformat()
+
 NEWS = [
     SimpleNamespace(
         url="https://www.example-news.com/ibm-earnings",
         title="IBM beats quarterly earnings estimates",
         description="IBM (IBM) reported quarterly revenue above forecasts.",
         content="long search content",
-        published_date="2026-12-04",
+        published_date=RECENT,
     ),
     SimpleNamespace(
         url="https://markets.example.com/ibm-deal",
@@ -70,7 +75,7 @@ def test_maps_search_results_to_fmp_news_fields():
     assert news[0] == {
         "symbol": "IBM",
         "title": "IBM beats quarterly earnings estimates",
-        "publishedDate": "2026-12-04",
+        "publishedDate": RECENT,
         "text": "IBM (IBM) reported quarterly revenue above forecasts.",
         "site": "example-news.com",
         "url": NEWS[0].url,

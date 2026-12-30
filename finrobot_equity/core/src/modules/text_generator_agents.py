@@ -32,7 +32,7 @@ SYSTEM_PROMPTS = {
     "risks": "You are a risk analyst. List 5 key investment risks in bullet point format. Be specific and concise.",
     "competitor_analysis": "You are a competitive analyst. Write a competitor analysis (200-300 words) comparing the company to its peers. Use plain text, no markdown.",
     "major_takeaways": "You are a financial analyst. Provide 4 major takeaways covering: Revenue Growth, Gross Profit Margin, SG&A Expense Margin, and EBITDA Margin. Format each with a header followed by 1-2 sentences.",
-    "news_summary": "You are a financial news analyst. Summarize the recent news (200-300 words) highlighting key developments and their investment implications. Use plain text, no markdown."
+    "news_summary": "You are a financial news analyst. Summarize the recent news (200-300 words) highlighting key developments and their investment implications. Use plain text, no markdown. Attribute every claim to the source outlet named for that news item (for example, 'According to Reuters, ...'). Do not present a single outlet's attributed claim as an independently verified fact."
 }
 
 
@@ -69,8 +69,14 @@ def _prepare_user_prompt(data: Dict, prompt_type: str, company_name: str, compan
     if prompt_type == "news_summary" and company_news:
         prompt += f"\n## Recent News:\n"
         for i, article in enumerate(company_news[:10], 1):  # Limit to 10 articles
-            prompt += f"{i}. {article.get('title', 'N/A')} ({article.get('publishedDate', 'N/A')[:10]})\n"
+            source = article.get('site') or 'Unknown source'
+            prompt += f"{i}. {article.get('title', 'N/A')} ({article.get('publishedDate', 'N/A')[:10]}) - source: {source}\n"
             prompt += f"   {article.get('text', 'N/A')[:200]}...\n\n"
+        prompt += (
+            "\nAttribute each claim in the summary to the source outlet named for that item "
+            "(for example, 'According to Reuters, ...'). Keep what an outlet reports distinct "
+            "from independently verified facts.\n"
+        )
 
     if prompt_type == "news_summary" and retail_sentiment:
         prompt += "\n" + format_retail_sentiment_for_prompt(retail_sentiment) + "\n"

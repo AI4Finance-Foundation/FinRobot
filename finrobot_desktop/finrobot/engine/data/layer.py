@@ -266,6 +266,7 @@ class DataLayer:
         primary_result: DataResult | None = None
         secondary_count = 0
         circuit_open: list[str] = []
+        provider_errors: list[str] = []
         for provider in self._providers:
             if data_type not in provider.capabilities():
                 continue
@@ -277,6 +278,11 @@ class DataLayer:
             except ProviderError as e:
                 self._record_provider_failure(provider.name, e)
                 logger.warning(f"Provider '{provider.name}' failed for {ticker}/{data_type}: {e}")
+                # Provider adapters sanitize their errors before raising
+                # ProviderError (in particular, never include key-bearing URLs).
+                # Keep those concise details in the final failure response so a
+                # user can distinguish a plan restriction from a transient 429.
+                provider_errors.append(f"{provider.name}: {e}")
                 continue
             self._health.record_success(provider.name)
 
@@ -397,6 +403,10 @@ class DataLayer:
             f"Data unavailable ({ticker} / {data_type}): all data sources failed "
             f"and no cache is available."
         )
+        if provider_errors:
+            msg += " Provider errors: " + "; ".join(provider_errors)
+        if circuit_open:
+            msg += " Providers in cooldown: " + ", ".join(circuit_open)
         logger.error(msg)
         return DataResult(
             data={"error": msg},

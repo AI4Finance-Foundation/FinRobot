@@ -97,7 +97,17 @@ _NWC_CHANGE_NAMES = [
 
 def _make_ticker(symbol: str) -> yf.Ticker:
     """Create a Ticker. Let yfinance use its internal curl_cffi session."""
-    return yf.Ticker(symbol)
+    # Yahoo's Shanghai suffix is .SS; users commonly enter the standard .SH
+    # suffix or put the exchange first (SH.600519). Translate those aliases at
+    # the source boundary while keeping the app's ticker identity unchanged.
+    cleaned = symbol.strip().upper()
+    if cleaned.endswith(".SH") and cleaned[:-3].isdigit():
+        cleaned = cleaned[:-3] + ".SS"
+    elif cleaned.startswith("SH.") and cleaned[3:].isdigit():
+        cleaned = cleaned[3:] + ".SS"
+    elif cleaned.startswith("SZ.") and cleaned[3:].isdigit():
+        cleaned = cleaned[3:] + ".SZ"
+    return yf.Ticker(cleaned)
 
 
 def _get_row(df: pd.DataFrame | None, names: Sequence[str]) -> pd.Series | None:

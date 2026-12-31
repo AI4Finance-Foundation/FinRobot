@@ -1,6 +1,6 @@
-pyautogen>=0.2.19
-# AutoGen 0.2.x emits message payloads compatible with the OpenAI 1.20 API.
-openai>=1.13,<1.21
+pyautogen==0.2.19
+httpx==0.27.2
+openai==1.20.0
 ipython
 huggingface_hub
 matplotlib
@@ -17,7 +17,7 @@ numpy
 pandas
 pyPDF2
 reportlab
-pyautogen[retrievechat]
+pyautogen[retrievechat]==0.2.19
 
 # packaging
 setuptools>=41.4.0

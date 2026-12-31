@@ -82,20 +82,12 @@ cd /path/to/FinRobot      # repo root
 pip install -e .
 ```
 
-The AutoGen package currently supports Python 3.10 and 3.11. Python 3.12 is
-rejected by the package metadata because this legacy dependency set has not
-been validated there. In Jupyter, install into the active kernel's interpreter
-and select that environment as the notebook kernel:
-
-```bash
-python -m pip install -e .
-python -m pip install ipykernel
-python -m ipykernel install --user --name finrobot --display-name "Python (FinRobot)"
-```
-
-For the `autogen` import, install the `pyautogen` distribution (the import
-namespace and distribution name are different). Running `pip` from another
-environment does not make the package available to the current notebook.
+V0 notebooks use the AutoGen 0.2 package family. Keep the dependency versions
+from `finrobot_autogen/requirements.txt` together; mixing `pyautogen` 0.2 with
+the newer `autogen-agentchat`/AG2 packages can produce an `autogen` namespace
+that is missing `agentchat` or optional contrib modules. To repair an existing
+environment, reinstall the pinned V0 stack with `python -m pip install -e .`
+and restart the notebook kernel.
 
 Or from PyPI:
 
@@ -140,7 +132,91 @@ cp config_api_keys_sample config_api_keys
 
 Load them into the environment with `finrobot.utils.register_keys_from_json("config_api_keys")`. Only fill in the keys for the data sources you actually use — the others can stay as placeholders.
 
+- `FINNHUB_API_KEY` enables Finnhub quotes, company news, and basic financials.
+- `FMP_API_KEY` enables financial statements, ratios, historical metrics, and SEC filing links.
+- `SEC_API_KEY` enables SEC filing section extraction and filing downloads.
+- `REDDIT_CLIENT_ID` and `REDDIT_CLIENT_SECRET` enable Reddit data.
+- `TWITTER_BEARER_TOKEN` enables the optional Twitter/FinNLP paths.
+
+You can use `YFinanceUtils` for the quote, history, statements, dividends, and
+recommendations it provides without a Finnhub key. It does not replace FMP or
+SEC credentials for historical filing metrics or SEC filing extraction.
+
+For the Ollama function-call notebook, the OpenAI-compatible API base URL is
+normally `http://127.0.0.1:11434/v1` (Ollama's default port), and the config
+entry needs a non-empty placeholder `api_key` such as `ollama`. Make sure the
+model named in the config has been pulled locally before starting the chat.
+
 Both `OAI_CONFIG_LIST` and `config_api_keys` are gitignored. The `*_sample` files are the ones under version control; never commit the filled-in copies.
+
+### Local Ollama models
+
+AutoGen talks to Ollama through its OpenAI-compatible endpoint. Start Ollama,
+pull a model that supports tool calling (for example `llama3.1`), then put this
+entry in `OAI_CONFIG_LIST`:
+
+```json
+[
+  {
+    "model": "llama3.1",
+    "base_url": "http://127.0.0.1:11434/v1",
+    "api_key": "ollama"
+  }
+]
+```
+
+Use the same `llm_config` shape as the other AutoGen examples:
+
+```python
+llm_config = {"config_list": config_list, "timeout": 120, "temperature": 0}
+assistant = SingleAssistant("Market_Analyst", llm_config=llm_config)
+```
+
+Ollama model capabilities vary. A model that cannot return tool calls may
+answer normally but fail in workflows that need registered Python functions.
+See the two [`ollama` beginner notebooks](tutorials_beginner/) for complete
+examples.
+
+### Non-US stock symbols
+
+`YFinanceUtils` passes the symbol directly to Yahoo Finance. Use Yahoo's
+exchange suffixes, for example `600519.SS` (Shanghai), `000001.SZ` (Shenzhen),
+and `0700.HK` (Hong Kong). In the desktop app, `.SH` and `SH.` Shanghai
+spellings are also normalized to Yahoo's `.SS` form:
+
+```python
+from finrobot.data_source import YFinanceUtils
+
+prices = YFinanceUtils.get_stock_data("600519.SS", "2024-01-01", "2024-12-31")
+```
+
+Use the English company name when looking up a symbol. Yahoo's listing coverage
+and available fields vary by exchange and ticker; a valid suffix cannot make
+unavailable financial statements appear. The current wrapper uses Yahoo only,
+so it does not provide a dedicated China/Hong Kong market data source.
+
+### Controlling OpenAI API usage
+
+For a monthly spend cap, configure an enforced hard spend limit for the
+organization, project, or API key in the OpenAI API platform. A spend alert only
+sends a notification; it does not stop API traffic. Hard limits can return 429
+errors once reached. See [OpenAI spend limits](https://developers.openai.com/api/docs/guides/spend-limits).
+
+In AutoGen, `max_consecutive_auto_reply` limits how many agent replies can run
+without another user response. It bounds a conversation loop, but it is not a
+requests-per-minute limiter. For example:
+
+```python
+assistant = SingleAssistant(
+    "Market_Analyst",
+    llm_config=llm_config,
+    max_consecutive_auto_reply=3,
+)
+```
+
+Lower this value for workflows that do not need long tool-call chains. If the
+429 says the request or token rate was exceeded, reduce concurrent calls and
+follow the [OpenAI rate-limit guide](https://developers.openai.com/api/docs/guides/rate-limits).
 
 ---
 

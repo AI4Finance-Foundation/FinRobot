@@ -236,6 +236,7 @@ class FinRobotSettings(BaseSettings):
     # Settings to fill this in. Dismissal of that banner is persisted here:
     sec_identity_dismissed_at: datetime | None = None
     sec_holdings_auto_refresh: bool = False
+    execscout_enabled: bool = False
 
     # Infrastructure
     cache_db_path: str = ""  # resolved at runtime by paths.default_data_cache_db_path()

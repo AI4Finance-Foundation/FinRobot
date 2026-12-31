@@ -3537,6 +3537,8 @@ export interface components {
       sec_identity_dismissed_at?: string | null
       /** Sec Holdings Auto Refresh */
       sec_holdings_auto_refresh: boolean
+      /** Execscout Enabled */
+      execscout_enabled: boolean
       /** Log Level */
       log_level: string
       /** Log To File */
@@ -3571,6 +3573,8 @@ export interface components {
       sec_identity_dismissed_at?: string | null
       /** Sec Holdings Auto Refresh */
       sec_holdings_auto_refresh?: boolean | null
+      /** Execscout Enabled */
+      execscout_enabled?: boolean | null
       /** Log Level */
       log_level?: ('DEBUG' | 'INFO' | 'WARNING' | 'ERROR' | 'CRITICAL') | null
       /** Log To File */

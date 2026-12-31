@@ -59,6 +59,7 @@ class DataType(StrEnum):
     INSIDER_TRADES = "insider_trades"  # Form 4 — insider transactions
     INSTITUTIONAL_HOLDINGS = "institutional_holdings"  # 13F — via local cache (no reverse API)
     PROXY_STATEMENT = "proxy_statement"  # DEF 14A — executive compensation / governance
+    SP500_SAY_ON_PAY = "sp500_say_on_pay"  # Item 5.07 advisory votes, one public snapshot
     SCHEDULE_13 = "schedule_13"  # SC 13D (activist) / SC 13G (passive) — 5%+ holders
     # SOX-302 CEO certification (Exhibit 31.1) text from the latest 10-Q/10-K.
     # The signer is, by law, the CURRENT principal executive officer — a

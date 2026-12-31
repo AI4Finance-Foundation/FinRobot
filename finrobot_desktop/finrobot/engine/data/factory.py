@@ -81,6 +81,11 @@ def build_provider_chain(settings: Any) -> list[Any]:
 
         providers.append(AdanosProvider(api_key=settings.adanos_api_key))
 
+    if getattr(settings, "execscout_enabled", False):
+        from finrobot.engine.data.providers.execscout_provider import ExecScoutProvider
+
+        providers.append(ExecScoutProvider())
+
     # News aggregator — always registered; uses yfinance Ticker.news (free, no
     # key) as its always-on source, plus Alpha Vantage sentiment when a key is
     # provided. (Its old free source, Yahoo's RSS headline feed, was 404'd by

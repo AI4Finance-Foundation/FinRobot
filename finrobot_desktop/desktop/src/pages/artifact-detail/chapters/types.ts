@@ -450,10 +450,21 @@ export type OwnershipDegradedReason =
   | 'fetch_error'
   | 'parse_failed'
 
+export interface SayOnPayVoteShape {
+  meeting_date: string
+  checked: string
+  votes_for: number
+  votes_against: number
+  abstentions?: number | null
+  support_pct: number
+  filing_url: string
+}
+
 export interface OwnershipGovernanceShape {
   insider_transactions?: InsiderTransactionShape[]
   institutional_holdings?: InstitutionalHoldingShape[]
   proxy_compensation?: ProxyCompensationShape | null
+  say_on_pay?: SayOnPayVoteShape | null
   schedule13_alerts?: ScheduleThirteenAlertShape[]
   generated_at?: string
   degraded_sections?: string[]

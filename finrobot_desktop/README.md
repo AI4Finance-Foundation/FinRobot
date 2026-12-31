@@ -113,9 +113,13 @@ Everything here is pure Python with no model in the loop, which is what makes th
 
 ### Data layer
 
-Seven providers in `finrobot/engine/data/providers/`, behind a common interface with health tracking and automatic failover:
+The standard providers in `finrobot/engine/data/providers/` share a common interface with health tracking and automatic failover:
 
 `yfinance` · `edgar` (SEC) · `fmp` · `finnhub` · `adanos` (retail sentiment) · `news_aggregator` · `fx`
+
+Enable **ExecScout** in Settings → Data Sources to add the latest covered S&P 500 advisory pay vote to Ownership & Governance. It is off by default and needs no key. FinRobot downloads one public [ExecScout snapshot](https://execscout.org/data) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), caches it for six hours and matches symbols locally. The request does not include your research ticker.
+
+Support is calculated from votes for divided by votes for plus votes against. It excludes abstentions and broker non-votes. Use the linked Form 8-K, Item 5.07 for the meeting details and the issuer's official result. A missing vote or unavailable feed does not prevent the rest of the report from running.
 
 Supporting pieces: response caching, a symbol index, quote batching, SEC holdings sync, and a validator that rejects malformed provider payloads before they reach the compute engine.
 

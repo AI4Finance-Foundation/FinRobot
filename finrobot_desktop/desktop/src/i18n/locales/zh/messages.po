@@ -837,6 +837,58 @@ msgid "chapter.ownership.heading.institutions"
 msgstr "机构持仓（13F-HR）"
 
 #. js-lingui-explicit-id
+msgid "chapter.ownership.vote.heading"
+msgstr "高管薪酬咨询性投票"
+
+#. js-lingui-explicit-id
+msgid "chapter.ownership.vote.meeting"
+msgstr "股东大会 · {date}"
+
+#. js-lingui-explicit-id
+msgid "chapter.ownership.vote.support"
+msgstr "支持率"
+
+#. js-lingui-explicit-id
+msgid "chapter.ownership.vote.denominator"
+msgstr "赞成票 ÷（赞成票 + 反对票）"
+
+#. js-lingui-explicit-id
+msgid "chapter.ownership.vote.for"
+msgstr "赞成票"
+
+#. js-lingui-explicit-id
+msgid "chapter.ownership.vote.against"
+msgstr "反对票"
+
+#. js-lingui-explicit-id
+msgid "chapter.ownership.vote.abstain"
+msgstr "未计入的弃权票 · {count}"
+
+#. js-lingui-explicit-id
+msgid "chapter.ownership.vote.checked"
+msgstr "核对日期 {date}"
+
+#. js-lingui-explicit-id
+msgid "chapter.ownership.vote.absent"
+msgstr "标普 500 快照中没有匹配的薪酬投票记录。"
+
+#. js-lingui-explicit-id
+msgid "chapter.ownership.vote.invalid"
+msgstr "无法核实票数或披露文件。"
+
+#. js-lingui-explicit-id
+msgid "chapter.ownership.vote.unavailable"
+msgstr "暂时无法获取 ExecScout 投票数据。"
+
+#. js-lingui-explicit-id
+msgid "settings.execscout.votes"
+msgstr "包含标普 500 高管薪酬投票"
+
+#. js-lingui-explicit-id
+msgid "settings.execscout.privacy"
+msgstr "FinRobot 下载公开的投票数据，并在本地匹配股票代码。"
+
+#. js-lingui-explicit-id
 msgid "chapter.ownership.heading.compensation"
 msgstr "高管薪酬（DEF 14A）"
 

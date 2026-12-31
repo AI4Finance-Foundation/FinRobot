@@ -149,6 +149,75 @@ model named in the config has been pulled locally before starting the chat.
 
 Both `OAI_CONFIG_LIST` and `config_api_keys` are gitignored. The `*_sample` files are the ones under version control; never commit the filled-in copies.
 
+### Local Ollama models
+
+AutoGen talks to Ollama through its OpenAI-compatible endpoint. Start Ollama,
+pull a model that supports tool calling (for example `llama3.1`), then put this
+entry in `OAI_CONFIG_LIST`:
+
+```json
+[
+  {
+    "model": "llama3.1",
+    "base_url": "http://127.0.0.1:11434/v1",
+    "api_key": "ollama"
+  }
+]
+```
+
+Use the same `llm_config` shape as the other AutoGen examples:
+
+```python
+llm_config = {"config_list": config_list, "timeout": 120, "temperature": 0}
+assistant = SingleAssistant("Market_Analyst", llm_config=llm_config)
+```
+
+Ollama model capabilities vary. A model that cannot return tool calls may
+answer normally but fail in workflows that need registered Python functions.
+See the two [`ollama` beginner notebooks](tutorials_beginner/) for complete
+examples.
+
+### Non-US stock symbols
+
+`YFinanceUtils` passes the symbol directly to Yahoo Finance. Use Yahoo's
+exchange suffixes, for example `600519.SS` (Shanghai), `000001.SZ` (Shenzhen),
+and `0700.HK` (Hong Kong). In the desktop app, `.SH` and `SH.` Shanghai
+spellings are also normalized to Yahoo's `.SS` form:
+
+```python
+from finrobot.data_source import YFinanceUtils
+
+prices = YFinanceUtils.get_stock_data("600519.SS", "2024-01-01", "2024-12-31")
+```
+
+Use the English company name when looking up a symbol. Yahoo's listing coverage
+and available fields vary by exchange and ticker; a valid suffix cannot make
+unavailable financial statements appear. The current wrapper uses Yahoo only,
+so it does not provide a dedicated China/Hong Kong market data source.
+
+### Controlling OpenAI API usage
+
+For a monthly spend cap, configure an enforced hard spend limit for the
+organization, project, or API key in the OpenAI API platform. A spend alert only
+sends a notification; it does not stop API traffic. Hard limits can return 429
+errors once reached. See [OpenAI spend limits](https://developers.openai.com/api/docs/guides/spend-limits).
+
+In AutoGen, `max_consecutive_auto_reply` limits how many agent replies can run
+without another user response. It bounds a conversation loop, but it is not a
+requests-per-minute limiter. For example:
+
+```python
+assistant = SingleAssistant(
+    "Market_Analyst",
+    llm_config=llm_config,
+    max_consecutive_auto_reply=3,
+)
+```
+
+Lower this value for workflows that do not need long tool-call chains. If the
+429 says the request or token rate was exceeded, reduce concurrent calls and
+follow the [OpenAI rate-limit guide](https://developers.openai.com/api/docs/guides/rate-limits).
+
 ---
 
 ## Tutorials

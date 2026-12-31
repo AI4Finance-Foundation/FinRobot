@@ -524,11 +524,21 @@ _DATA_PROBE_TICKER = "AAPL"  # stable, always-present on every source
 async def _probe_fmp(key: str) -> None:
     from finrobot.engine.data.providers.fmp_provider import FMPProvider
 
-    # stable /profile: free-plan full coverage, so a healthy key always passes
-    # regardless of tier (the plan-gated endpoints would false-fail free keys).
+    # Probe the endpoints used by AI Research. /profile only proves that a key
+    # is accepted; it can be available on a free plan that cannot fetch any of
+    # the statements the research pipeline requires. These are deliberately
+    # small AAPL quarterly requests and the probe is only run on user action.
     provider = FMPProvider(api_key=key)
     try:
-        await provider._get("/profile", params={"symbol": _DATA_PROBE_TICKER})
+        for endpoint in (
+            "/income-statement",
+            "/balance-sheet-statement",
+            "/cash-flow-statement",
+        ):
+            await provider._get(
+                endpoint,
+                params={"symbol": _DATA_PROBE_TICKER, "period": "quarter", "limit": 1},
+            )
     finally:
         await provider.close()
 

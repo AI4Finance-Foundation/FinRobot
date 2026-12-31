@@ -1,8 +1,22 @@
 import os
+from pathlib import Path
 from typing_extensions import Annotated
-from IPython import get_ipython
 
 default_path = "coding/"
+
+
+def _coding_path(relative_path: str) -> Path:
+    """Resolve a tool-supplied path and keep it inside the coding workspace."""
+    root = Path(default_path).resolve()
+    requested = Path(relative_path)
+    if requested.is_absolute():
+        raise ValueError("Coding tool paths must be relative to the coding workspace.")
+    resolved = (root / requested).resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise ValueError("Coding tool path escapes the coding workspace.") from exc
+    return resolved
 
 
 class IPythonUtils:
@@ -11,6 +25,8 @@ class IPythonUtils:
         """
         run cell in ipython and return the execution result.
         """
+        from IPython import get_ipython
+
         ipython = get_ipython()
         result = ipython.run_cell(cell)
         log = str(result.result)
@@ -26,13 +42,10 @@ class IPythonUtils:
         """
         Display image in Jupyter Notebook.
         """
-        log = __class__.exec_python(
-            f"from IPython.display import Image, display\n\ndisplay(Image(filename='{image_path}'))"
-        )
-        if not log:
-            return "Image displayed successfully"
-        else:
-            return log
+        from IPython.display import Image, display
+
+        display(Image(filename=image_path))
+        return "Image displayed successfully"
 
 
 class CodingUtils:  # Borrowed from https://microsoft.github.io/autogen/docs/notebooks/agentchat_function_call_code_writing
@@ -41,14 +54,14 @@ class CodingUtils:  # Borrowed from https://microsoft.github.io/autogen/docs/not
         """
         List files in choosen directory.
         """
-        files = os.listdir(default_path + directory)
+        files = os.listdir(_coding_path(directory))
         return str(files)
 
     def see_file(filename: Annotated[str, "Name and path of file to check."]) -> str:
         """
         Check the contents of a chosen file.
         """
-        with open(default_path + filename, "r") as file:
+        with open(_coding_path(filename), "r") as file:
             lines = file.readlines()
         formatted_lines = [f"{i+1}:{line}" for i, line in enumerate(lines)]
         file_contents = "".join(formatted_lines)
@@ -67,7 +80,9 @@ class CodingUtils:  # Borrowed from https://microsoft.github.io/autogen/docs/not
         """
         Replace old piece of code with new one. Proper indentation is important.
         """
-        with open(default_path + filename, "r+") as file:
+        if start_line < 1 or end_line < start_line:
+            raise ValueError("Line numbers must be positive and end_line >= start_line.")
+        with open(_coding_path(filename), "r+") as file:
             file_contents = file.readlines()
             file_contents[start_line - 1 : end_line] = [new_code + "\n"]
             file.seek(0)
@@ -82,8 +97,8 @@ class CodingUtils:  # Borrowed from https://microsoft.github.io/autogen/docs/not
         """
         Create a new file with provided code.
         """
-        directory = os.path.dirname(default_path + filename)
-        os.makedirs(directory, exist_ok=True)
-        with open(default_path + filename, "w") as file:
+        target = _coding_path(filename)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(target, "w") as file:
             file.write(code)
         return "File created successfully"

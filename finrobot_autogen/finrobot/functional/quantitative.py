@@ -8,6 +8,7 @@ from typing import Annotated, List, Tuple
 from matplotlib import pyplot as plt
 from pprint import pformat
 from IPython import get_ipython
+from .price_data import normalize_yfinance_price_data
 
 
 class DeployedCapitalAnalyzer(bt.Analyzer):
@@ -97,9 +98,11 @@ class BackTraderUtils:
         cerebro.addstrategy(strategy_class, **strategy_params)
 
         # Create a data feed
-        data = bt.feeds.PandasData(
-            dataname=yf.download(ticker_symbol, start_date, end_date, auto_adjust=True)
+        downloaded = yf.download(
+            ticker_symbol, start_date, end_date, auto_adjust=True, progress=False
         )
+        normalized = normalize_yfinance_price_data(downloaded, ticker_symbol)
+        data = bt.feeds.PandasData(dataname=normalized)
         cerebro.adddata(data)  # Add the data feed
         # Set our desired cash start
         cerebro.broker.setcash(cash)

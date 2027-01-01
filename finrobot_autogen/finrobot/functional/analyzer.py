@@ -359,24 +359,33 @@ class ReportAnalysisUtils:
         hist = YFinanceUtils.get_stock_data(ticker_symbol, start, end)
 
         # 获取其他相关信息
-        info = YFinanceUtils.get_stock_info(ticker_symbol)
-        close_price = hist["Close"].iloc[-1]
+        try:
+            info = YFinanceUtils.get_stock_info(ticker_symbol) or {}
+        except Exception:
+            info = {}
+        currency = info.get("currency", "N/A")
+        has_prices = hist is not None and not hist.empty and "Close" in hist
+        close_price = hist["Close"].iloc[-1] if has_prices else None
 
         # Calculate the average daily trading volume
         six_months_start = (filing_date - timedelta(weeks=26)).strftime("%Y-%m-%d")
-        hist_last_6_months = hist[
-            (hist.index >= six_months_start) & (hist.index <= end)
-        ]
+        hist_last_6_months = (
+            hist[(hist.index >= six_months_start) & (hist.index <= end)]
+            if has_prices
+            else hist
+        )
 
         # 计算这6个月的平均每日交易量
         avg_daily_volume_6m = (
             hist_last_6_months["Volume"].mean()
-            if not hist_last_6_months["Volume"].empty
-            else 0
+            if hist_last_6_months is not None
+            and "Volume" in hist_last_6_months
+            and not hist_last_6_months["Volume"].empty
+            else None
         )
 
-        fiftyTwoWeekLow = hist["Low"].min()
-        fiftyTwoWeekHigh = hist["High"].max()
+        fiftyTwoWeekLow = hist["Low"].min() if has_prices and "Low" in hist else None
+        fiftyTwoWeekHigh = hist["High"].max() if has_prices and "High" in hist else None
 
         # avg_daily_volume_6m = hist['Volume'].mean()
 
@@ -385,24 +394,43 @@ class ReportAnalysisUtils:
 
         # Print the result
         # print(f"Over the past 6 months, the average daily trading volume for {ticker_symbol} was: {avg_daily_volume_6m:.2f}")
-        rating, _ = YFinanceUtils.get_analyst_recommendations(ticker_symbol)
-        target_price = FMPUtils.get_target_price(ticker_symbol, filing_date)
-        # Both return a message instead of a number when there is no figure
-        market_cap = FMPUtils.get_historical_market_cap(ticker_symbol, filing_date)
-        bvps = FMPUtils.get_historical_bvps(ticker_symbol, filing_date)
+        try:
+            rating, _ = YFinanceUtils.get_analyst_recommendations(ticker_symbol)
+        except Exception:
+            rating = None
+        try:
+            target_price = FMPUtils.get_target_price(ticker_symbol, filing_date)
+        except Exception:
+            target_price = None
+        try:
+            market_cap = FMPUtils.get_historical_market_cap(ticker_symbol, filing_date)
+        except Exception:
+            market_cap = None
+        try:
+            bvps = FMPUtils.get_historical_bvps(ticker_symbol, filing_date)
+        except Exception:
+            bvps = None
         result = {
             "Rating": rating,
             "Target Price": target_price,
-            f"6m avg daily vol ({info['currency']}mn)": "{:.2f}".format(
-                avg_daily_volume_6m / 1e6
+            f"6m avg daily vol ({currency}mn)": (
+                f"{avg_daily_volume_6m / 1e6:.2f}"
+                if avg_daily_volume_6m is not None
+                else "N/A"
             ),
-            f"Closing Price ({info['currency']})": "{:.2f}".format(close_price),
-            f"Market Cap ({info['currency']}mn)": (
-                "N/A" if isinstance(market_cap, str) else "{:.2f}".format(market_cap / 1e6)
+            f"Closing Price ({currency})": (
+                f"{close_price:.2f}" if close_price is not None else "N/A"
             ),
-            f"52 Week Price Range ({info['currency']})": "{:.2f} - {:.2f}".format(
-                fiftyTwoWeekLow, fiftyTwoWeekHigh
+            f"Market Cap ({currency}mn)": (
+                f"{market_cap / 1e6:.2f}"
+                if isinstance(market_cap, (int, float))
+                else "N/A"
             ),
-            f"BVPS ({info['currency']})": "N/A" if isinstance(bvps, str) else "{:.2f}".format(bvps),
+            f"52 Week Price Range ({currency})": (
+                f"{fiftyTwoWeekLow:.2f} - {fiftyTwoWeekHigh:.2f}"
+                if fiftyTwoWeekLow is not None and fiftyTwoWeekHigh is not None
+                else "N/A"
+            ),
+            f"BVPS ({currency})": f"{bvps:.2f}" if isinstance(bvps, (int, float)) else "N/A",
         }
         return result

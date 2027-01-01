@@ -1,7 +1,8 @@
 import asyncio
 import logging
+from collections.abc import Callable, Coroutine
 from datetime import datetime, timezone
-from typing import Any, Literal, overload
+from typing import Any, Literal, TypeVar, overload
 
 from pydantic import ValidationError
 
@@ -49,6 +50,39 @@ logger = logging.getLogger(__name__)
 # entries); every other data_type remains raw-fetch only.
 CanonicalSnapshot = NormalizedPrice | NormalizedFinancials | NormalizedForwardEstimates
 _CANONICAL_TYPES = (DataType.PRICE, DataType.FINANCIALS, DataType.FORWARD_ESTIMATES)
+_T = TypeVar("_T")
+
+
+async def _await_single_flight(
+    registry: dict[tuple[DataType, str], asyncio.Future[_T]],
+    key: tuple[DataType, str],
+    coro_fn: Callable[[], Coroutine[Any, Any, _T]],
+) -> _T:
+    """Coalesce concurrent identical misses onto one shielded Task.
+
+    Shielding isolates caller cancellation (e.g. a disconnected client or
+    per-request timeout) so cancelling one waiter never cancels the shared
+    upstream fetch for other concurrent callers. Taking a lazy ``coro_fn``
+    avoids instantiating an unawaited coroutine when joining an existing flight.
+    Registering cleanup before ``asyncio.shield`` ensures the registry evicts
+    synchronously before any waiter resumes, and retrieving ``done.exception()``
+    prevents asyncio from logging unretrieved exceptions when all callers have
+    already cancelled.
+    """
+    existing = registry.get(key)
+    if existing is not None:
+        return await asyncio.shield(existing)
+    task: asyncio.Future[_T] = asyncio.ensure_future(coro_fn())
+    registry[key] = task
+
+    def _cleanup(done: asyncio.Future[_T]) -> None:
+        if registry.get(key) is done:
+            registry.pop(key, None)
+        if not done.cancelled():
+            done.exception()
+
+    task.add_done_callback(_cleanup)
+    return await asyncio.shield(task)
 
 
 class DataLayer:
@@ -180,6 +214,17 @@ class DataLayer:
         connection pools shut down cleanly during lifespan teardown.
         Safe to call multiple times.
         """
+        pending_raw = [t for t in self._inflight_raw.values() if not t.done()]
+        pending_canonical = [t for t in self._inflight_canonical.values() if not t.done()]
+        for raw_task in pending_raw:
+            raw_task.cancel()
+        for canon_task in pending_canonical:
+            canon_task.cancel()
+        if pending_raw:
+            await asyncio.gather(*pending_raw, return_exceptions=True)
+        if pending_canonical:
+            await asyncio.gather(*pending_canonical, return_exceptions=True)
+
         for provider in self._providers:
             close_fn = getattr(provider, "close", None)
             if callable(close_fn):
@@ -236,17 +281,11 @@ class DataLayer:
         # fetch_canonical: no await between the miss check and the registry
         # insert, so two coroutines can never both create the in-flight Task.
         sf_key = (data_type, cache_key)
-        existing = self._inflight_raw.get(sf_key)
-        if existing is not None:
-            return await existing
-        task: asyncio.Future[DataResult] = asyncio.ensure_future(
-            self._fetch_uncached(data_type, ticker, cache_key, **kwargs)
+        return await _await_single_flight(
+            self._inflight_raw,
+            sf_key,
+            lambda: self._fetch_uncached(data_type, ticker, cache_key, **kwargs),
         )
-        self._inflight_raw[sf_key] = task
-        try:
-            return await task
-        finally:
-            self._inflight_raw.pop(sf_key, None)
 
     async def _fetch_uncached(
         self, data_type: DataType, ticker: str, cache_key: str, **kwargs: Any
@@ -495,17 +534,11 @@ class DataLayer:
         # await between the miss check and the registry insert, so two coroutines
         # can never both create the in-flight Task.
         key = (data_type, ticker)
-        existing = self._inflight_canonical.get(key)
-        if existing is not None:
-            return await existing
-        task: asyncio.Future[CanonicalSnapshot] = asyncio.ensure_future(
-            self._fetch_canonical_uncached(data_type, ticker)
+        return await _await_single_flight(
+            self._inflight_canonical,
+            key,
+            lambda: self._fetch_canonical_uncached(data_type, ticker),
         )
-        self._inflight_canonical[key] = task
-        try:
-            return await task
-        finally:
-            self._inflight_canonical.pop(key, None)
 
     async def _fetch_canonical_uncached(
         self, data_type: DataType, ticker: str

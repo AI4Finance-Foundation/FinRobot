@@ -91,6 +91,7 @@ def validate_ownership_governance(output: object) -> ValidationResult:
         bool(output.insider_transactions)
         or bool(output.institutional_holdings)
         or output.proxy_compensation is not None
+        or output.say_on_pay is not None
         or bool(output.schedule13_alerts)
     )
     if populated or output.degraded_sections:

@@ -29,6 +29,61 @@ const baseProv = (form: string): FilingProvenanceShape => ({
 })
 
 describe('ChapterOwnershipGovernance', () => {
+  const ballot = {
+    meeting_date: '2026-05-21',
+    checked: '2026-05-25',
+    support_pct: 18.9267,
+    votes_for: 120364416,
+    votes_against: 515585650,
+    abstentions: 1208877,
+    filing_url: 'https://www.sec.gov/Archives/edgar/data/766704/000119312526237176/d113025d8k.htm',
+  }
+
+  it('shows the dated vote and its filing even if the proxy could not be loaded', () => {
+    const ownership = { say_on_pay: ballot, degraded_sections: ['proxy_compensation'] }
+    render(wrap(<ChapterOwnershipGovernance ownership={ownership} reportingCurrency="USD" />))
+    expect(screen.getByText('Meeting on 2026-05-21')).toBeInTheDocument()
+    expect(screen.getByText('18.93%')).toBeInTheDocument()
+    expect(screen.getByText('120,364,416')).toBeInTheDocument()
+    expect(screen.getByText('515,585,650')).toBeInTheDocument()
+    expect(screen.getByText(/Abstentions excluded · 1,208,877/)).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: /SEC 8-K/ })).toHaveAttribute('href', ballot.filing_url)
+    expect(screen.getByRole('link', { name: 'ExecScout' })).toHaveAttribute(
+      'href',
+      'https://execscout.org/data',
+    )
+  })
+
+  it.each([
+    { support_pct: 91 },
+    { votes_for: -10 },
+    { filing_url: 'https://www.sec.gov.example.org/filing.htm' },
+  ])('rejects unverified values and links in imported reports', (override) => {
+    const ownership = { say_on_pay: { ...ballot, ...override } }
+    render(wrap(<ChapterOwnershipGovernance ownership={ownership} reportingCurrency="USD" />))
+    expect(screen.getByText(/could not be verified/)).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: /SEC 8-K/ })).not.toBeInTheDocument()
+  })
+
+  it('leaves historical reports unchanged when no vote was requested', () => {
+    render(wrap(<ChapterOwnershipGovernance ownership={{}} reportingCurrency="USD" />))
+    expect(screen.queryByText(/Advisory vote on executive pay/)).not.toBeInTheDocument()
+  })
+
+  it.each([
+    ['no_recent_filings', /No matching advisory vote/],
+    ['fetch_error', /ExecScout voting data is unavailable/],
+    ['parse_failed', /could not be verified/],
+  ] as const)('distinguishes %s from a zero vote', (reason, message) => {
+    const ownership = {
+      degraded_sections: ['say_on_pay'],
+      degraded_reasons: { say_on_pay: reason },
+    }
+    render(wrap(<ChapterOwnershipGovernance ownership={ownership} reportingCurrency="USD" />))
+    expect(screen.getByText(message)).toBeInTheDocument()
+    expect(screen.queryByText('0.00%')).not.toBeInTheDocument()
+  })
+
   it('renders settings CTA when ownership_governance is absent', () => {
     render(wrap(<ChapterOwnershipGovernance ownership={null} reportingCurrency="USD" />))
     expect(screen.getByText(/SEC EDGAR identity required/i)).toBeInTheDocument()

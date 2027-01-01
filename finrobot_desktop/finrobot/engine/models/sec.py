@@ -23,7 +23,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field, model_validator
 
 
 # ---------------------------------------------------------------------------
@@ -196,6 +196,31 @@ class ProxyCompensation(BaseModel):
     provenance: FilingProvenance
 
 
+class SayOnPayVote(BaseModel):
+    """An advisory vote on named executive compensation, reported in Form 8-K Item 5.07."""
+
+    meeting_date: date
+    checked: date
+    votes_for: int = Field(strict=True, ge=0)
+    votes_against: int = Field(strict=True, ge=0)
+    abstentions: int | None = Field(default=None, strict=True, ge=0)
+    filing_url: str = Field(
+        pattern=r"^https://www\.sec\.gov/Archives/edgar/data/[0-9]+/[0-9]{18}/[A-Za-z0-9_.-]+\.html?$"
+    )
+
+    @model_validator(mode="after")
+    def valid_ballot(self) -> SayOnPayVote:
+        if self.votes_for + self.votes_against == 0 or self.meeting_date > self.checked:
+            raise ValueError("Invalid say-on-pay counts or meeting date")
+        return self
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def support_pct(self) -> float:
+        # Abstentions and broker non-votes are excluded. This is not a pass/fail rule.
+        return 100 * self.votes_for / (self.votes_for + self.votes_against)
+
+
 class ScheduleThirteenAlert(BaseModel):
     """5%+ shareholder activity (Schedule 13D = activist, 13G = passive)."""
 
@@ -214,12 +239,16 @@ class ScheduleThirteenAlert(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+DegradedReason = Literal["identity_missing", "no_recent_filings", "fetch_error", "parse_failed"]
+
+
 class OwnershipGovernanceAnalysis(BaseModel):
     """Persisted under ``artifact.outputs.structured.ownership_governance``."""
 
     insider_transactions: list[InsiderTransaction] = Field(default_factory=list)
     institutional_holdings: list[InstitutionalHolding] = Field(default_factory=list)
     proxy_compensation: ProxyCompensation | None = None
+    say_on_pay: SayOnPayVote | None = None
     schedule13_alerts: list[ScheduleThirteenAlert] = Field(default_factory=list)
     generated_at: datetime
     # Marks degraded sub-sections so the UI can render a "data unavailable"
@@ -233,10 +262,7 @@ class OwnershipGovernanceAnalysis(BaseModel):
     #   no_recent_filings  → chapter.ownership.degraded.insiders.no_recent_filings
     #   fetch_error        → chapter.ownership.degraded.insiders.fetch_error
     #   parse_failed       → chapter.ownership.degraded.proxy.parse_failed
-    degraded_reasons: dict[
-        str,
-        Literal["identity_missing", "no_recent_filings", "fetch_error", "parse_failed"],
-    ] = Field(default_factory=dict)
+    degraded_reasons: dict[str, DegradedReason] = Field(default_factory=dict)
 
     # Data-freshness / fetch warnings lifted from the SEC payloads (e.g. the
     # 13F cache serving a stale quarter). builders._collect_warnings hoists

@@ -436,8 +436,14 @@ async def _execute_ownership_governance_analysis(
     # SOX-302 CEO cert (Ex-31.1 of the latest 10-Q/10-K): the authoritative
     # current-CEO name, fresher than the annual proxy after a succession.
     cert_task = _fetch_optional_sec(deps, ticker, DataType.CEO_CERTIFICATION)
-    insider, holdings, proxy, schedule13, cert = await asyncio.gather(
-        insider_task, holdings_task, proxy_task, schedule13_task, cert_task
+
+    async def optional_votes() -> dict[str, Any] | None:
+        if not getattr(deps.settings, "execscout_enabled", False):
+            return None
+        return await _fetch_optional_sec(deps, "SP500", DataType.SP500_SAY_ON_PAY)
+
+    insider, holdings, proxy, schedule13, cert, votes = await asyncio.gather(
+        insider_task, holdings_task, proxy_task, schedule13_task, cert_task, optional_votes()
     )
 
     analysis = compute_ownership_governance(
@@ -446,6 +452,8 @@ async def _execute_ownership_governance_analysis(
         proxy_data=proxy,
         schedule13_data=schedule13,
         cert_data=cert,
+        vote_data=votes,
+        ticker=ticker,
     )
 
     # Populate degraded_reasons based on what _fetch_optional_sec returned.
@@ -473,6 +481,12 @@ async def _execute_ownership_governance_analysis(
         f"transactions, {len(analysis.institutional_holdings)} institutional holders, "
         f"proxy compensation {'available' if analysis.proxy_compensation else 'unavailable'}."
     )
+    if analysis.say_on_pay is not None:
+        vote = analysis.say_on_pay
+        narrative += (
+            f" Say-on-pay support on {vote.meeting_date}: {vote.support_pct:.2f}%"
+            f" of votes for and against (ExecScout, {vote.filing_url})."
+        )
     if analysis.degraded_sections:
         narrative += f" Degraded sections: {', '.join(analysis.degraded_sections)}."
     return StepOutput(text=narrative, structured=analysis)

@@ -1,23 +1,26 @@
 """Ownership & Governance analysis from SEC raw provider payloads.
 
 The functions in this module are deterministic adapters: they convert
-EdgarToolsProvider JSON payloads into the persisted SEC Pydantic models.
+EdgarTools and optional ExecScout payloads into the persisted SEC Pydantic models.
 No LLM touches these numbers.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import re
 from datetime import date, datetime, timezone
 from typing import Any
 
 from finrobot.engine.models.sec import (
+    DegradedReason,
     FilingProvenance,
     InsiderTransaction,
     InstitutionalHolding,
     OwnershipGovernanceAnalysis,
     ProxyCompensation,
+    SayOnPayVote,
     ScheduleThirteenAlert,
 )
 
@@ -1145,6 +1148,33 @@ def _latest_insider_provenance(
     return max(matches, key=lambda t: t.filing_date).provenance
 
 
+def build_say_on_pay(snapshot: dict[str, Any], ticker: str) -> SayOnPayVote | None:
+    """Match the issuer locally. A missing ballot is different from zero support."""
+    symbol = ticker.strip().upper().replace(".", "-")
+    matches = [row for row in snapshot["records"] if row["ticker"] == symbol]
+    if not matches:
+        return None
+    # The snapshot contract is one advisory vote per issuer. Don't silently
+    # choose a row when the provider changes the schema or returns duplicates.
+    if len(matches) != 1 or "director" in matches[0] or "withheld" in matches[0]:
+        raise ValueError("Ambiguous advisory ballot")
+    row = matches[0]
+    vote = SayOnPayVote(
+        meeting_date=date.fromisoformat(row["meeting"]),
+        checked=date.fromisoformat(snapshot["checked"]),
+        votes_for=row["for"],
+        votes_against=row["against"],
+        abstentions=row.get("abstain"),
+        filing_url=row["filing"],
+    )
+    # ExecScout publishes the percentage rounded to four decimal places.
+    if isinstance(row["support"], bool) or not math.isclose(
+        vote.support_pct, row["support"], abs_tol=0.00005
+    ):
+        raise ValueError("Published support does not match the vote counts")
+    return vote
+
+
 def compute_ownership_governance(
     *,
     insider_data: dict[str, Any] | None,
@@ -1152,6 +1182,8 @@ def compute_ownership_governance(
     proxy_data: dict[str, Any] | None,
     schedule13_data: dict[str, Any] | None = None,
     cert_data: dict[str, Any] | None = None,
+    vote_data: dict[str, Any] | None = None,
+    ticker: str = "",
 ) -> OwnershipGovernanceAnalysis:
     degraded_sections: list[str] = []
 
@@ -1225,12 +1257,34 @@ def compute_ownership_governance(
         if not schedule13_alerts and schedule13_data.get("available") is False:
             degraded_sections.append("schedule13_alerts")
 
+    vote = None
+    reasons: dict[str, DegradedReason] = {}
+    if vote_data is not None:
+        if vote_data.get("available") is False:
+            reasons["say_on_pay"] = "fetch_error"
+        else:
+            try:
+                vote = build_say_on_pay(vote_data, ticker)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                reasons["say_on_pay"] = "parse_failed"
+            if vote is None:
+                reasons.setdefault("say_on_pay", "no_recent_filings")
+        if vote is None:
+            degraded_sections.append("say_on_pay")
+
     # Lift fetch warnings (e.g. 13F stale-quarter) off the raw payloads into
     # the analysis object — builders._collect_warnings only walks structured
     # models, so warnings dropped here would never reach
     # artifact.outputs.warnings. Deduped, order-preserving.
     warnings: list[str] = []
-    for payload in (insider_data, institutional_data, proxy_data, schedule13_data, cert_data):
+    for payload in (
+        insider_data,
+        institutional_data,
+        proxy_data,
+        schedule13_data,
+        cert_data,
+        vote_data,
+    ):
         for warning in (payload or {}).get("warnings") or []:
             if warning not in warnings:
                 warnings.append(warning)
@@ -1239,8 +1293,10 @@ def compute_ownership_governance(
         insider_transactions=insiders,
         institutional_holdings=institutions,
         proxy_compensation=proxy,
+        say_on_pay=vote,
         schedule13_alerts=schedule13_alerts,
         generated_at=datetime.now(tz=timezone.utc),
         degraded_sections=degraded_sections,
+        degraded_reasons=reasons,
         warnings=warnings,
     )

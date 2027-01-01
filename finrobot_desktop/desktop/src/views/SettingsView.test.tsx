@@ -14,6 +14,7 @@ const OK_SETTINGS = {
   sec_user_agent: 'Acme Capital alpha@acme.com',
   sec_identity_active: true,
   sec_holdings_auto_refresh: true,
+  execscout_enabled: false,
   log_level: 'INFO',
   log_to_file: false,
   log_retention_days: 7,
@@ -112,6 +113,18 @@ function renderWithQuery(ui: React.ReactElement) {
 }
 
 describe('SettingsView', () => {
+  it('opts in to ExecScout votes without sending an API key', async () => {
+    renderWithQuery(<SettingsView />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Data Sources' }))
+    const toggle = await screen.findByRole('checkbox', { name: /say-on-pay/ })
+    expect(toggle).not.toBeChecked()
+    fireEvent.click(toggle)
+    expect(toggle).toBeChecked()
+    await waitFor(() =>
+      expect(api.PUT).toHaveBeenCalledWith('/api/settings', { body: { execscout_enabled: true } }),
+    )
+  })
+
   // The section title and the left-nav item share the same label, so target
   // the section heading (h2) specifically rather than the ambiguous text.
   it('renders AI 模型 section', async () => {

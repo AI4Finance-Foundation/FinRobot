@@ -84,6 +84,7 @@ export default function SettingsView() {
   const [adanosKey, setAdanosKey] = useState('')
   const [alphaVantageKey, setAlphaVantageKey] = useState('')
   const [secUserAgent, setSecUserAgent] = useState('')
+  const [execscoutEnabled, setExecscoutEnabled] = useState(false)
   const [modelName, setModelName] = useState('')
   const [llmApiKey, setLlmApiKey] = useState('')
   // When true, the AI Model section shows the "add a custom provider" form
@@ -115,6 +116,7 @@ export default function SettingsView() {
     initializedRef.current = true
     if (settingsResp.model_name) setModelName(settingsResp.model_name)
     if (settingsResp.sec_user_agent) setSecUserAgent(settingsResp.sec_user_agent)
+    setExecscoutEnabled(settingsResp.execscout_enabled ?? false)
   }, [settingsResp, initializedRef])
 
   // ── POST /api/settings/clear-secret mutation ─────────────────────────────
@@ -431,6 +433,8 @@ export default function SettingsView() {
                   onClearSecret={handleClearSecret}
                   secUserAgent={secUserAgent}
                   setSecUserAgent={setSecUserAgent}
+                  execscoutEnabled={execscoutEnabled}
+                  setExecscoutEnabled={setExecscoutEnabled}
                   serverSecUserAgent={settingsResp.sec_user_agent ?? ''}
                   secIdentityActive={settingsResp.sec_identity_active ?? false}
                 />

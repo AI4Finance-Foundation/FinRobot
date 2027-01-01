@@ -1,11 +1,11 @@
-// Chapter 12 — Ownership & Governance. Four sub-blocks:
+// Chapter 12 — Ownership & Governance.
 //   1. Insider Transactions (Form 4)        — flat row table
 //   2. Institutional Holdings (13F top N)   — flat row table
 //   3. Proxy Compensation (DEF 14A)         — KvGrid of CEO comp + pay ratio
 //   4. Schedule 13D/G Alerts                — list of 5%+ shareholder events
 //
-// Every number here came from SEC EDGAR via EdgarTools (Form 4 / 13F-HR /
-// DEF 14A / 13D / 13G). `degraded_sections` marks any sub-block whose data
+// Optional say-on-pay results come from ExecScout's Item 5.07 snapshot.
+// Other blocks use EdgarTools. `degraded_sections` marks any sub-block whose data
 // source was unavailable at run-time (e.g. 13F cache empty) so we render a
 // dedicated cold-state placeholder instead of a misleading empty table.
 //
@@ -26,6 +26,7 @@ import type {
   OwnershipDegradedReason,
   OwnershipGovernanceShape,
   ProxyCompensationShape,
+  SayOnPayVoteShape,
   ScheduleThirteenAlertShape,
 } from './types'
 import { useI18n } from '../../../i18n'
@@ -153,6 +154,24 @@ export function ChapterOwnershipGovernance({
           <EmptyNote>{t('chapter.ownership.empty.compensation')}</EmptyNote>
         )}
       </SubChapter>
+
+      {(ownership.say_on_pay || degraded.has('say_on_pay')) && (
+        <SubChapter heading={t('chapter.ownership.vote.heading')}>
+          {ownership.say_on_pay && !degraded.has('say_on_pay') ? (
+            <PayVote vote={ownership.say_on_pay} />
+          ) : reasons.say_on_pay === 'no_recent_filings' ? (
+            <EmptyNote>{t('chapter.ownership.vote.absent')}</EmptyNote>
+          ) : (
+            <DegradedPlaceholder
+              reason={
+                reasons.say_on_pay === 'parse_failed'
+                  ? t('chapter.ownership.vote.invalid')
+                  : t('chapter.ownership.vote.unavailable')
+              }
+            />
+          )}
+        </SubChapter>
+      )}
 
       <SubChapter heading={t('chapter.ownership.heading.alerts')}>
         {degraded.has('schedule13_alerts') ? (
@@ -632,6 +651,60 @@ function CompensationGrid({
           {t('chapter.ownership.source.def14a', { date: formatDate(comp.filing_date, locale) })}
         </ProvenanceLink>{' '}
         <TermTip term="DEF 14A" />
+      </p>
+    </>
+  )
+}
+
+function PayVote({ vote }: { vote: SayOnPayVoteShape }): React.ReactElement {
+  const { t, locale } = useI18n()
+  // Imported reports may not have passed through the current provider.
+  const validCount = (n: number) => Number.isSafeInteger(n) && n >= 0
+  const total = vote.votes_for + vote.votes_against
+  if (
+    !validCount(vote.votes_for) ||
+    !validCount(vote.votes_against) ||
+    (vote.abstentions != null && !validCount(vote.abstentions)) ||
+    total === 0 ||
+    !Number.isFinite(vote.support_pct) ||
+    Math.abs((100 * vote.votes_for) / total - vote.support_pct) > 0.00005 ||
+    !/^https:\/\/www\.sec\.gov\/Archives\/edgar\/data\/\d+\/\d{18}\/[\w.-]+\.html?$/.test(
+      vote.filing_url,
+    )
+  ) {
+    return <DegradedPlaceholder reason={t('chapter.ownership.vote.invalid')} />
+  }
+  const count = new Intl.NumberFormat(locale === 'zh' ? 'zh-CN' : 'en-US')
+  return (
+    <>
+      <MetricModule
+        title={t('chapter.ownership.vote.meeting', { date: formatDate(vote.meeting_date, locale) })}
+        accent="violet"
+        cells={[
+          {
+            label: t('chapter.ownership.vote.support'),
+            value: formatPercent(vote.support_pct, locale, 2, true),
+            sub: t('chapter.ownership.vote.denominator'),
+            ratio: vote.support_pct / 100,
+          },
+          { label: t('chapter.ownership.vote.for'), value: count.format(vote.votes_for) },
+          { label: t('chapter.ownership.vote.against'), value: count.format(vote.votes_against) },
+        ]}
+      />
+      <p style={kvFooter}>
+        {t('chapter.ownership.vote.abstain', {
+          count: vote.abstentions == null ? '—' : count.format(vote.abstentions),
+        })}
+        {' · '}
+        <a href={vote.filing_url} target="_blank" rel="noopener noreferrer">
+          SEC 8-K §5.07
+        </a>
+        {' · '}
+        <a href="https://execscout.org/data" target="_blank" rel="noopener noreferrer">
+          ExecScout
+        </a>
+        {' · '}
+        {t('chapter.ownership.vote.checked', { date: formatDate(vote.checked, locale) })}
       </p>
     </>
   )

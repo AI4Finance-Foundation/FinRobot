@@ -48,6 +48,7 @@ const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   yfinance: 'Yahoo Finance',
   finnhub: 'Finnhub',
   edgar_tools: 'SEC EDGAR',
+  execscout: 'ExecScout',
   adanos: 'Adanos',
   alpha_vantage: 'Alpha Vantage',
   news_aggregator: 'News Aggregator',
@@ -59,6 +60,7 @@ const KEYED_PROVIDER_ROWS = new Set([
   'yfinance',
   'fmp',
   'edgar_tools',
+  'execscout',
   'finnhub',
   'adanos',
   'alpha_vantage',
@@ -171,6 +173,8 @@ interface DataSourcesPanelProps {
   onClearSecret: (field: string) => void
   secUserAgent: string
   setSecUserAgent: (v: string) => void
+  execscoutEnabled: boolean
+  setExecscoutEnabled: (enabled: boolean) => void
   /** settingsResp.sec_user_agent — what the server currently holds. */
   serverSecUserAgent: string
   secIdentityActive: boolean
@@ -198,6 +202,8 @@ export function DataSourcesPanel({
   onClearSecret,
   secUserAgent,
   setSecUserAgent,
+  execscoutEnabled,
+  setExecscoutEnabled,
   serverSecUserAgent,
   secIdentityActive,
 }: DataSourcesPanelProps): React.ReactElement {
@@ -484,6 +490,26 @@ export function DataSourcesPanel({
               {renderSignupLink(DATA_SOURCE_SIGNUP_URLS.alphaVantage)}
             </>
           }
+        />
+
+        <DataSourceRow
+          health={healthByName.get('execscout')}
+          name={PROVIDER_DISPLAY_NAMES.execscout}
+          control={
+            <label>
+              <input
+                type="checkbox"
+                checked={execscoutEnabled}
+                onChange={(event) => {
+                  const enabled = event.currentTarget.checked
+                  setExecscoutEnabled(enabled)
+                  scheduleStandardSave({ execscout_enabled: enabled })
+                }}
+              />{' '}
+              {t('settings.execscout.votes')}
+            </label>
+          }
+          hint={t('settings.execscout.privacy')}
         />
 
         {/* Remaining live-feed providers with no key to configure

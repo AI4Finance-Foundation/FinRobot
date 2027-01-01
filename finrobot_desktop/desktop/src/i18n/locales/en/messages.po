@@ -837,6 +837,58 @@ msgid "chapter.ownership.heading.institutions"
 msgstr "Institutional Holdings (13F-HR)"
 
 #. js-lingui-explicit-id
+msgid "chapter.ownership.vote.heading"
+msgstr "Advisory vote on executive pay"
+
+#. js-lingui-explicit-id
+msgid "chapter.ownership.vote.meeting"
+msgstr "Meeting on {date}"
+
+#. js-lingui-explicit-id
+msgid "chapter.ownership.vote.support"
+msgstr "Support"
+
+#. js-lingui-explicit-id
+msgid "chapter.ownership.vote.denominator"
+msgstr "For ÷ (for + against)"
+
+#. js-lingui-explicit-id
+msgid "chapter.ownership.vote.for"
+msgstr "Votes for"
+
+#. js-lingui-explicit-id
+msgid "chapter.ownership.vote.against"
+msgstr "Votes against"
+
+#. js-lingui-explicit-id
+msgid "chapter.ownership.vote.abstain"
+msgstr "Abstentions excluded · {count}"
+
+#. js-lingui-explicit-id
+msgid "chapter.ownership.vote.checked"
+msgstr "Checked {date}"
+
+#. js-lingui-explicit-id
+msgid "chapter.ownership.vote.absent"
+msgstr "No matching advisory vote in the S&P 500 snapshot."
+
+#. js-lingui-explicit-id
+msgid "chapter.ownership.vote.invalid"
+msgstr "The vote counts or filing could not be verified."
+
+#. js-lingui-explicit-id
+msgid "chapter.ownership.vote.unavailable"
+msgstr "ExecScout voting data is unavailable."
+
+#. js-lingui-explicit-id
+msgid "settings.execscout.votes"
+msgstr "Include S&P 500 say-on-pay votes"
+
+#. js-lingui-explicit-id
+msgid "settings.execscout.privacy"
+msgstr "FinRobot downloads the public voting dataset and matches tickers locally."
+
+#. js-lingui-explicit-id
 msgid "chapter.ownership.heading.compensation"
 msgstr "Executive Compensation (DEF 14A)"
 

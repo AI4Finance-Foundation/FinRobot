@@ -378,6 +378,22 @@ async def test_get_settings_reports_adanos_key_set(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_execscout_opt_in_is_persisted_and_reversible(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    app = _make_app(tmp_path)
+    replace = AsyncMock()
+    monkeypatch.setattr("finrobot.routes.settings._replace_runtime_settings", replace)
+    async with _client(app) as c:
+        assert (await c.get("/api/settings")).json()["execscout_enabled"] is False
+        for enabled in (True, False):
+            response = await c.put("/api/settings", json={"execscout_enabled": enabled})
+            assert response.status_code == 200
+            assert replace.await_args.args[1].execscout_enabled is enabled
+            assert load_non_secret_settings(app.state.settings_path)["execscout_enabled"] is enabled
+
+
+@pytest.mark.asyncio
 async def test_put_settings_does_not_pin_unchanged_fields(tmp_path: Path, monkeypatch: Any) -> None:
     """Submitting only model_name must not also write sec_user_agent etc."""
     settings = _settings(sec_user_agent="MyCo me@example.com")

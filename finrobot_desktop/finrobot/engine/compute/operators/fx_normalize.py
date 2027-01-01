@@ -171,19 +171,25 @@ def normalize_financialdata_to_usd(
 
     Field rules (identical caliber to the peer normalizer):
 
-    - **reporting-currency** (income statement + balance sheet line items) scaled by
-      ``reporting_fx_rate_to_usd``: ``income.revenue / ebitda / net_income /
-      operating_income / depreciation_amortization / rd_expense / sga_expense /
-      interest_expense / income_tax_expense`` and ``balance.total_debt /
-      total_cash``. ``None`` stays ``None`` (a missing figure is not 0).
+    - **reporting-currency** (income statement, balance sheet, and valuation
+      reporting-currency line items) scaled by ``reporting_fx_rate_to_usd``:
+      ``income.revenue / ebitda / net_income / operating_income /
+      depreciation_amortization / capital_expenditure / rd_expense / sga_expense /
+      interest_expense / income_tax_expense``, ``balance.total_debt / total_cash /
+      preferred_stock / noncontrolling_interest``, and
+      ``valuation.ebitda_operating / ebitda_reported / book_value_per_share``.
+      ``None`` stays ``None`` (a missing figure is not 0).
     - **quote-currency** (market quote) scaled by ``quote_fx_rate_to_usd``:
       ``market.market_cap`` and the per-share price fields
       ``current_price / price_52w_high / price_52w_low`` (all quoted in the quote
       currency).
-    - **enterprise_value** mixes quote-currency market_cap with reporting-currency
-      net debt; when the two currencies disagree the cached value is meaningless,
-      so it is dropped (recomputed downstream from the now-USD inputs). When they
-      agree it scales by the (shared) rate.
+    - **enterprise_value & EV multiples**: ``enterprise_value`` mixes
+      quote-currency market_cap with reporting-currency net debt, and
+      ``ev_ebitda / ev_ebitda_reported / ev_revenue`` depend on it; when the two
+      currencies disagree those cached values are meaningless, so they are dropped
+      (recomputed downstream from the now-USD inputs). When they agree,
+      ``enterprise_value`` scales by the (shared) rate and dimensionless EV
+      multiples are preserved.
     - **recomputed**: ``pe_ratio`` is re-derived from the converted USD
       ``market_cap / net_income``. It is NOT safely dimensionless when the
       provider computed it pre-normalization across two currencies (quote-ccy
@@ -247,6 +253,11 @@ def normalize_financialdata_to_usd(
         if inc.depreciation_amortization is not None
         else None
     )
+    # capital_expenditure is a reporting-currency cash-flow figure; scale it with
+    # revenue so dcf_seed's ttm_capex_pct (capex / revenue) stays currency-invariant.
+    converted.income.capital_expenditure = (
+        inc.capital_expenditure * reporting_rate if inc.capital_expenditure is not None else None
+    )
     converted.income.rd_expense = (
         inc.rd_expense * reporting_rate if inc.rd_expense is not None else None
     )
@@ -300,8 +311,18 @@ def normalize_financialdata_to_usd(
         mkt.price_52w_low * quote_rate if mkt.price_52w_low is not None else None
     )
 
-    # ----- enterprise_value (mixed) -----------------------------------------
-    ev = financials.valuation.enterprise_value
+    # ----- enterprise_value & reporting-currency valuation fields -----------
+    val = financials.valuation
+    converted.valuation.ebitda_operating = (
+        val.ebitda_operating * reporting_rate if val.ebitda_operating is not None else None
+    )
+    converted.valuation.ebitda_reported = (
+        val.ebitda_reported * reporting_rate if val.ebitda_reported is not None else None
+    )
+    converted.valuation.book_value_per_share = (
+        val.book_value_per_share * reporting_rate if val.book_value_per_share is not None else None
+    )
+    ev = val.enterprise_value
     if ev is not None:
         # EV = quote-ccy market_cap + reporting-ccy net debt. When the two
         # currencies disagree the cached value is meaningless; drop it so any
@@ -309,6 +330,13 @@ def normalize_financialdata_to_usd(
         converted.valuation.enterprise_value = (
             None if reporting_src != quote_src else ev * quote_rate
         )
+    if reporting_src != quote_src:
+        # Cross-currency EV multiples share the same mixed-currency hazard as EV
+        # itself; drop them when reporting != quote, and keep dimensionless ratios
+        # intact when both currencies agree.
+        converted.valuation.ev_ebitda = None
+        converted.valuation.ev_ebitda_reported = None
+        converted.valuation.ev_revenue = None
 
     # ----- pe_ratio (re-derived from the now-USD inputs) --------------------
     # The provider may have computed pe = mkt_cap(quote ccy) / net_income(reporting

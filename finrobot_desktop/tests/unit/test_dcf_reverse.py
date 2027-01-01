@@ -6,6 +6,8 @@ produce, plus edge cases. The forward formula itself is already covered by
 test_dcf.py and tests/audit/test_financial_sanity.py.
 """
 
+import pytest
+
 from finrobot.engine.compute.operators.dcf import (
     ReverseSolveReason,
     _price_for,
@@ -376,3 +378,86 @@ def test_market_implied_check_unreachable_option_value():
     assert mi.growth_ceiling == 0.50
     assert mi.ceiling_price is not None
     assert abs(mi.ceiling_price - ceiling) / ceiling < 0.01
+
+
+# ───────────────────────────────────────────────────────────────────
+# Decreasing / non-monotonic horizon curves & empty WACC brackets
+# ───────────────────────────────────────────────────────────────────
+
+
+def test_reverse_horizon_decreasing_when_growth_below_terminal_growth():
+    """When growth_rate < terminal_growth, implied price decreases with horizon.
+    Solving for the price at h=6 must still recover ~6.0 years instead of always
+    failing the increasing-only endpoint check."""
+    inputs = _make_inputs(terminal_growth_rate=0.03)
+    target = _price_for(inputs, 0.01, 0.10, 0.03, 6, False)
+    out = solve_for_implied_horizon(
+        inputs, target_price=target, growth_rate=0.01, wacc_override=0.10
+    )
+    assert out["price_at_lo"] > out["price_at_hi"]
+    assert out["reason_code"] is ReverseSolveReason.SOLVED
+    assert out["implied_horizon"] is not None
+    assert abs(out["implied_horizon"] - 6.0) < 0.05
+
+
+def test_reverse_horizon_decreasing_when_explicit_fcf_negative_terminal_positive():
+    """Capex-heavy grower whose explicit-period FCF is negative while steady-state
+    terminal FCF (capex normalized to D&A) is positive: adding explicit years
+    subtracts PV, so price decreases with horizon."""
+    inputs = _make_inputs(
+        ebitda_margin=0.10,
+        da_pct_revenue=0.05,
+        capex_pct_revenue=0.18,
+        nwc_pct_revenue=0.0,
+        terminal_growth_rate=0.025,
+    )
+    p1 = _price_for(inputs, 0.20, 0.10, 0.025, 1, False)
+    p8 = _price_for(inputs, 0.20, 0.10, 0.025, 8, False)
+    assert p1 > p8
+    out = solve_for_implied_horizon(
+        inputs, target_price=p8, growth_rate=0.20, wacc_override=0.10, max_horizon=15
+    )
+    assert out["reason_code"] is ReverseSolveReason.SOLVED
+    assert out["implied_horizon"] is not None
+    assert abs(out["implied_horizon"] - 8.0) < 0.05
+
+
+def test_reverse_horizon_decreasing_out_of_range_reason_codes():
+    """On a decreasing horizon curve, targets above price_at_lo must report
+    TARGET_ABOVE_RANGE and targets below price_at_hi must report TARGET_BELOW_RANGE."""
+    inputs = _make_inputs(terminal_growth_rate=0.03)
+    p_lo = _price_for(inputs, 0.01, 0.10, 0.03, 1, False)
+    p_hi = _price_for(inputs, 0.01, 0.10, 0.03, 20, False)
+    assert p_lo > p_hi
+
+    above = solve_for_implied_horizon(
+        inputs, target_price=p_lo * 1.1, growth_rate=0.01, wacc_override=0.10, max_horizon=20
+    )
+    assert above["implied_horizon"] is None
+    assert above["reason_code"] is ReverseSolveReason.TARGET_ABOVE_RANGE
+
+    below = solve_for_implied_horizon(
+        inputs, target_price=p_hi * 0.9, growth_rate=0.01, wacc_override=0.10, max_horizon=20
+    )
+    assert below["implied_horizon"] is None
+    assert below["reason_code"] is ReverseSolveReason.TARGET_BELOW_RANGE
+
+
+@pytest.mark.parametrize("tg_override", [0.20, 0.25])
+def test_reverse_wacc_bracket_at_or_below_terminal_growth_returns_out_of_range(
+    tg_override: float,
+):
+    """When terminal_growth >= bracket upper bound, clipping lo above tg produces
+    an empty bracket (lo >= hi). Return OUT_OF_WACC_RANGE cleanly with an ordered
+    bracket instead of ZeroDivisionError or an inverted [lo, hi] interval."""
+    inputs = _make_inputs(terminal_growth_rate=0.03)
+    out = solve_for_implied_wacc(
+        inputs,
+        target_price=200.0,
+        bracket=(0.04, 0.20),
+        tg_override=tg_override,
+    )
+    assert out["implied_wacc"] is None
+    assert out["computed_price"] is None
+    assert out["reason_code"] is ReverseSolveReason.OUT_OF_WACC_RANGE
+    assert out["bracket"][0] <= out["bracket"][1]

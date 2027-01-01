@@ -296,10 +296,13 @@ async def compute_dcf_seed(body: DcfSeedRequest, request: Request) -> DcfSeedRes
             tg_override=body.tg_override,
             mid_year=body.mid_year,
         )
-        wacc_range, tg_range = build_sensitivity_ranges(
-            result.wacc, result.inputs.terminal_growth_rate
+        effective_tg = (
+            body.tg_override if body.tg_override is not None else result.inputs.terminal_growth_rate
         )
-        sensitivity = calculate_sensitivity(dcf_inputs, wacc_range, tg_range)
+        wacc_range, tg_range = build_sensitivity_ranges(result.wacc, effective_tg)
+        sensitivity = calculate_sensitivity(
+            dcf_inputs, wacc_range, tg_range, mid_year=body.mid_year
+        )
         result = result.model_copy(update={"sensitivity_table": sensitivity})
 
         current_price = financial_data.market.current_price

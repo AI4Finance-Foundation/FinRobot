@@ -17,6 +17,7 @@ explicit, named residual — never silently absorbed, never LLM-narrated.
 
 from __future__ import annotations
 
+import math
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -217,9 +218,14 @@ def _revenue_cagr(inputs_dump: dict[str, Any] | None) -> float | None:
         return None
     prod = 1.0
     for r in rates:
-        if not isinstance(r, (int, float)):
+        if isinstance(r, bool) or not isinstance(r, (int, float)):
             return None
-        prod *= 1.0 + float(r)
+        factor = 1.0 + float(r)
+        if not math.isfinite(factor) or factor <= 0:
+            return None
+        prod *= factor
+    if not math.isfinite(prod) or prod <= 0:
+        return None
     return float(prod ** (1.0 / len(rates)) - 1.0)
 
 
@@ -350,6 +356,7 @@ def _rating_item(old: str | None, new: str | None) -> DeltaItem:
 
 def _build_attribution(
     a: Artifact,
+    b: Artifact,
     a_dcf: dict[str, Any] | None,
     b_dcf: dict[str, Any] | None,
     blocked_reason: str | None,
@@ -404,6 +411,11 @@ def _build_attribution(
             formatted_total=fmt_total,
         )
 
+    b_inputs_dump = _dcf_inputs_dump(b)
+    b_terminal_growth = _num(_b_param(b_dcf, "terminal_growth_rate"))
+    if b_terminal_growth is None and b_inputs_dump is not None:
+        b_terminal_growth = _num(b_inputs_dump.get("terminal_growth_rate"))
+
     items: list[AttributionItem] = []
     # (override key for re-pricer, old value, new value, registry key)
     plan: list[tuple[str, float | None, float | None, str]] = [
@@ -411,7 +423,7 @@ def _build_attribution(
         (
             "terminal_growth",
             _num(a_inputs_dump.get("terminal_growth_rate")),
-            _num(_b_param(b_dcf, "terminal_growth_rate")),
+            b_terminal_growth,
             "terminal_growth",
         ),
     ]
@@ -941,7 +953,9 @@ def build_semantic_delta(a: Artifact, b: Artifact) -> SemanticDelta:
     assumptions_moved = any(
         d.key in _ASSUMPTION_KEYS and d.direction in ("up", "down") for d in drivers
     )
-    attribution = _build_attribution(a, a_dcf, b_dcf, blocked_reason, currency, assumptions_moved)
+    attribution = _build_attribution(
+        a, b, a_dcf, b_dcf, blocked_reason, currency, assumptions_moved
+    )
 
     identical = (
         all(it.direction == "flat" for it in conclusion)

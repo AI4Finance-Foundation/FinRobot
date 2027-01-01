@@ -14,7 +14,7 @@ from modules.market_data_api import (
     project_ebitda_for_peers,
     get_company_news
 )
-from modules.text_generator_agents import generate_text_section
+from modules.text_generator_agents import generate_text_section, is_missing_section
 
 # 新增模块导入
 from modules.sensitivity_analyzer import SensitivityAnalyzer
@@ -490,23 +490,13 @@ def main():
                         model=openai_model
                     )
                     
-                    # Fallback validation can remain here as a safety net
-                    if text_type == "competitor_analysis" and (not generated_text or len(generated_text.split('.')) < 3):
-                         print(f"⚠️ Warning: Competitor analysis seems too short, using fallback.")
-                         generated_text = f"{args.company_name} demonstrates competitive positioning within its industry sector through consistent financial performance and strategic market positioning relative to key competitors."
-                    
-                    elif text_type == "major_takeaways" and "Revenue Growth:" not in generated_text:
-                         print(f"⚠️ Warning: Major takeaways missing required sections, using fallback.")
-                         generated_text = f"Revenue Growth: {args.company_name}'s revenue growth shows consistent performance trends.\n\nGross Profit Margin: {args.company_name}'s gross profit margins demonstrate operational effectiveness.\n\nSG&A Expense Margin: {args.company_name}'s SG&A expense management shows disciplined cost control.\n\nEBITDA Margin Stability: {args.company_name}'s EBITDA margin stability reflects strong underlying fundamentals."
-
-                    elif text_type == "news_summary" and (not generated_text or len(generated_text.split()) < 50):
-                        print(f"⚠️ Warning: News summary seems too short, using fallback.")
-                        generated_text = f"Recent news coverage for {args.company_name} reflects ongoing market interest and developments in the company's operations and strategic initiatives."
-
                     file_path = os.path.join(text_output_dir, f"{text_type}.txt")
                     with open(file_path, "w", encoding="utf-8") as f:
                         f.write(generated_text)
-                    print(f"✅ Successfully generated and saved '{text_type}' to {file_path}")
+                    if is_missing_section(generated_text):
+                        print(f"❌ '{text_type}' was not generated, the report will say so")
+                    else:
+                        print(f"✅ Successfully generated and saved '{text_type}' to {file_path}")
                     
                 except Exception as e:
                     print(f"Error generating text for '{text_type}': {e}")

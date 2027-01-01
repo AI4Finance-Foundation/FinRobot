@@ -88,19 +88,28 @@ class ContractClause:
 # ── C1: headline upside band ─────────────────────────────────────────────────
 
 
+def _structured_dict(artifact: "Artifact") -> dict[str, Any] | None:
+    """Return ``artifact.outputs.structured`` iff it is a dict, else None."""
+    structured = artifact.outputs.structured
+    return structured if isinstance(structured, dict) else None
+
+
 def _clause_c1_upside_band(artifact: "Artifact") -> Finding | None:
     """target/entry must sit in the calibrated divergence band. Band selection is
     type-agnostic: a corroborated estimate (``valuation_synthesis.weighted_price``
     present = ≥2 methods agreed) gets the wider multi-method band; a lone method
     (no synthesis block, or weighted_price None) gets the tighter single-method
     band — its only cross-check is the market price itself."""
+    structured = _structured_dict(artifact)
+    if structured is None:
+        return None
     target = extract_target_price(artifact)
     entry = extract_entry_price(artifact)
     if target is None or entry is None or entry <= 0:
         return None  # no per-share headline to check (lbo / comps / ic_memo)
 
     ratio = target / entry
-    synthesis = artifact.outputs.structured.get("valuation_synthesis")
+    synthesis = structured.get("valuation_synthesis")
     corroborated = isinstance(synthesis, dict) and synthesis.get("weighted_price") is not None
     k = MARKET_DIVERGENCE_RATIO_K if corroborated else SINGLE_METHOD_DIVERGENCE_RATIO_K
     lo, hi = 1.0 / k, k
@@ -131,10 +140,13 @@ def _clause_c1b_method_span(artifact: "Artifact") -> Finding | None:
     mids and fires when max/min exceeds the shared leaf corroboration span; a
     value-withhold, never a refuse-to-rate. Every read is guarded — methods may be
     absent, a non-list, or (in unit fixtures) a list of bare names with no mid."""
+    structured = _structured_dict(artifact)
+    if structured is None:
+        return None
     target = extract_target_price(artifact)
     if target is None or target <= 0:
         return None  # no per-share headline to withhold
-    synthesis = artifact.outputs.structured.get("valuation_synthesis")
+    synthesis = structured.get("valuation_synthesis")
     if not isinstance(synthesis, dict):
         return None
     methods = synthesis.get("methods")
@@ -244,10 +256,13 @@ def _clause_c3_basis_matches_headline(artifact: "Artifact") -> Finding | None:
     (→ / target / 目标). No cue-anchored amount → NO-OP (cited per-method mids are
     not guessed to be the verdict). Catches a table-vs-prose desync the upstream
     narrative reconcile could itself have produced."""
+    structured = _structured_dict(artifact)
+    if structured is None:
+        return None
     target = extract_target_price(artifact)
     if target is None or target <= 0:
         return None
-    thesis = artifact.outputs.structured.get("thesis")
+    thesis = structured.get("thesis")
     if not isinstance(thesis, dict):
         return None
 
@@ -290,10 +305,12 @@ def _clause_c4_currency_caliber(artifact: "Artifact") -> Finding | None:
     TM), or (b) a currency block is present but missing quote_currency /
     reporting_currency (the caliber tags never resolved). Every read is guarded —
     numeric_audit is absent on plain dcf/ddm, currency absent on non-equity."""
+    structured = _structured_dict(artifact)
+    if structured is None:
+        return None
     target = extract_target_price(artifact)
     if target is None or target <= 0:
         return None
-    structured = artifact.outputs.structured
 
     numeric_audit = structured.get("numeric_audit")
     if isinstance(numeric_audit, dict):
@@ -356,10 +373,12 @@ def _clause_c6_single_method_disclosure(artifact: "Artifact") -> Finding | None:
     None) and a live headline exists, the basis MUST disclose it has no
     cross-check. Missing → a note (severity review) — the target still ships, the
     analyst is just told it has no second opinion. Never withholds."""
+    structured = _structured_dict(artifact)
+    if structured is None:
+        return None
     target = extract_target_price(artifact)
     if target is None or target <= 0:
         return None
-    structured = artifact.outputs.structured
     synthesis = structured.get("valuation_synthesis")
     if not isinstance(synthesis, dict) or synthesis.get("weighted_price") is not None:
         return None  # multi-method (corroborated) or no synthesis block → not C6's case
@@ -407,7 +426,9 @@ def _is_withheld(artifact: "Artifact") -> bool:
     may still carry recommendation=='REVIEW' (read-only back-compat — never
     written any more): treat it as withheld so C7 keeps scrubbing old artifacts.
     Either signal must drive C7 so a fallback $-slot can't resurrect the target."""
-    structured = artifact.outputs.structured
+    structured = _structured_dict(artifact)
+    if structured is None:
+        return False
     if structured.get("valuation_withheld") is True:
         return True
     thesis = structured.get("thesis")
@@ -437,7 +458,9 @@ def _clause_c7_no_resurrection(artifact: "Artifact") -> Finding | None:
     clauses (C1–C4) or the method-spread warnings."""
     if not _is_withheld(artifact):
         return None
-    structured = artifact.outputs.structured
+    structured = _structured_dict(artifact)
+    if structured is None:
+        return None
     for slot, parent_key in _FALLBACK_HEADLINE_SLOTS:
         container = structured.get(parent_key) if parent_key is not None else structured
         if not isinstance(container, dict):
@@ -505,6 +528,8 @@ def _scrub_headline_slots(structured: dict[str, Any]) -> None:
     thesis = structured.get("thesis")
     if isinstance(thesis, dict):
         thesis["price_target"] = None
+        if thesis.get("target_price") is not None:
+            thesis["target_price"] = None
     # Flat headline slots (plain dcf `implied_price`, plain ddm `equity_value_per_share`)
     # — absent for equity_research, so this is a no-op there.
     for slot in ("implied_price", "equity_value_per_share", "target_price"):
@@ -527,13 +552,14 @@ def _withhold(artifact: "Artifact", violations: list[tuple[ContractClause, Findi
     state any more). Type-agnostic: scrubs the authoritative thesis target, the flat
     per-share slots, and the nested fallback slots, so extract_target_price AND
     every direct consumer see None afterwards (the C7 invariant)."""
-    structured = artifact.outputs.structured
+    structured = _structured_dict(artifact)
     ids = [clause.id for clause, _ in violations]
 
-    _scrub_headline_slots(structured)
+    if structured is not None:
+        _scrub_headline_slots(structured)
 
-    structured["valuation_withheld"] = True
-    structured["withheld_reason"] = "contract_" + "+".join(ids)
+        structured["valuation_withheld"] = True
+        structured["withheld_reason"] = "contract_" + "+".join(ids)
 
     # The point-target conclusion is the tagline (a ≤60-char headline call that
     # often quotes the number) — neutralise it since the target is withheld. The
@@ -544,7 +570,7 @@ def _withhold(artifact: "Artifact", violations: list[tuple[ContractClause, Findi
         if "tagline" in narrative:
             narrative["tagline"] = None
 
-    numeric_audit = structured.get("numeric_audit")
+    numeric_audit = structured.get("numeric_audit") if structured is not None else None
     if isinstance(numeric_audit, dict):
         numeric_audit["artifact_status"] = "caveated"
 

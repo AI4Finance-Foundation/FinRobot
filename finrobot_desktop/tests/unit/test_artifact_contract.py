@@ -871,3 +871,75 @@ def test_c3_noop_when_dollar_amounts_have_no_conclusion_cue() -> None:
     before = art.model_dump()
     out = enforce_artifact_contract(art)
     assert out.model_dump() == before
+
+
+def test_c7_scrubs_thesis_target_price_and_stays_idempotent() -> None:
+    """_FALLBACK_HEADLINE_SLOTS includes ('target_price', 'thesis'), so C7 must
+    scrub thesis.target_price too — otherwise extract_target_price resurrects it
+    and re-running the contract keeps tripping."""
+    art = _artifact(
+        raw_data={"market": {"current_price": 100.0}},
+        structured={
+            "thesis": {
+                "price_target": None,
+                "target_price": 155.0,
+                "recommendation": "BUY",
+            },
+        },
+    )
+    once = enforce_artifact_contract(art)
+    assert once.outputs.structured["thesis"]["target_price"] is None
+    assert once.outputs.structured["thesis"]["price_target"] is None
+    assert once.outputs.structured["thesis"]["recommendation"] == "BUY"
+    assert extract_target_price(once) is None
+    assert once.outputs.structured["withheld_reason"] == "contract_C7"
+
+    snapshot = copy.deepcopy(once.model_dump())
+    twice = enforce_artifact_contract(once)
+    assert twice.model_dump()["outputs"]["structured"] == snapshot["outputs"]["structured"]
+
+
+def test_hard_withhold_scrubs_thesis_target_price_so_extractor_cannot_resurrect() -> None:
+    """Any hard withhold (here C1) must clear thesis.target_price alongside
+    thesis.price_target so extract_target_price returns None afterwards."""
+    art = _artifact(
+        raw_data={"market": {"current_price": 100.0}},
+        structured={
+            "thesis": {
+                "price_target": 350.0,
+                "target_price": 350.0,
+                "recommendation": "BUY",
+            },
+            "valuation_synthesis": {"weighted_price": None},
+        },
+    )
+    once = enforce_artifact_contract(art)
+    assert once.outputs.structured["thesis"]["price_target"] is None
+    assert once.outputs.structured["thesis"]["target_price"] is None
+    assert extract_target_price(once) is None
+    assert once.outputs.structured["withheld_reason"] == "contract_C1"
+
+    twice = enforce_artifact_contract(once)
+    assert twice.outputs.structured["withheld_reason"] == "contract_C1"
+
+
+def test_non_dict_structured_outputs_never_raise() -> None:
+    """Contract promises never to raise; a malformed/deserialized artifact whose
+    outputs.structured is None (or non-dict) must pass cleanly through all clauses
+    and degrade safely if C2 trips on llm_narrative."""
+    clean = _artifact(summary_text="clean summary")
+    clean.outputs.structured = None  # type: ignore[assignment]
+    out_clean = enforce_artifact_contract(clean)
+    assert out_clean.outputs.warnings == []
+
+    malformed = _artifact(
+        llm_narrative={
+            "tagline": "target $2172.062.06",
+            "valuation_overview": "DCF implies $2172.062.06 per share",
+        },
+    )
+    malformed.outputs.structured = None  # type: ignore[assignment]
+    out_bad = enforce_artifact_contract(malformed)
+    assert out_bad.outputs.llm_narrative["tagline"] is None
+    assert any(w.startswith("[CONTRACT/C2]") for w in _warnings(out_bad))
+    assert any(w.startswith("[CONTRACT/withheld]") for w in _warnings(out_bad))

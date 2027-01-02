@@ -322,26 +322,26 @@ def test_indexed_search_matches_bruteforce_oracle_randomized() -> None:
         "ZB",
     ]
     words_pool = [
-        "Apple",
-        "AppLovin",
-        "Applied",
-        "Apollo",
-        "Amazon",
-        "Alpha",
-        "Asset",
-        "American",
-        "Berkshire",
-        "Hathaway",
-        "Beta",
-        "Micro",
-        "Microsoft",
-        "Micron",
-        "Nvidia",
-        "Global",
-        "Capital",
-        "Systems",
-        "Zeta",
-        "Zebra",
+        "apple",
+        "applovin",
+        "applied",
+        "apollo",
+        "amazon",
+        "alpha",
+        "asset",
+        "american",
+        "berkshire",
+        "hathaway",
+        "beta",
+        "micro",
+        "microsoft",
+        "micron",
+        "nvidia",
+        "global",
+        "capital",
+        "systems",
+        "zeta",
+        "zebra",
     ]
     for trial in range(5):
         entries: list[SymbolEntry] = []
@@ -424,3 +424,41 @@ def test_duplicate_symbols_constructed_directly() -> None:
     idx = SymbolIndex(entries)
     got = [(h.symbol, h.name) for h in idx.search("foo", limit=5)]
     assert got == _brute_force_search(entries, "foo", limit=5)
+
+
+def test_exact_match_tie_break_and_max_unicode_prefix_bound() -> None:
+    """Exact match must win equal-score ties by symbol order, and U+10FFFF bounds must not leak."""
+    # Exact symbol match tie-break when exact match has worse raw rank than non-exact match.
+    entries_sym = [
+        SymbolEntry("AAPL", "Apple Inc", 2, ("apple",)),
+        SymbolEntry("AAP", "Advance Auto", 1002, ("advance",)),
+    ]
+    idx_sym = SymbolIndex(entries_sym)
+    assert [h.symbol for h in idx_sym.search("aap", limit=1)] == ["AAP"]
+    assert [(h.symbol, h.name) for h in idx_sym.search("aap", limit=1)] == _brute_force_search(
+        entries_sym, "aap", limit=1
+    )
+
+    # Exact symbol match vs name-word prefix match at identical score.
+    entries_word = [
+        SymbolEntry("ZETA", "Apple Zeta", 5, ("apple", "zeta")),
+        SymbolEntry("APP", "AppLovin", 1005, ("applovin",)),
+    ]
+    idx_word = SymbolIndex(entries_word)
+    assert [h.symbol for h in idx_word.search("app", limit=1)] == ["APP"]
+    assert [(h.symbol, h.name) for h in idx_word.search("app", limit=1)] == _brute_force_search(
+        entries_word, "app", limit=1
+    )
+
+    # Queries ending in U+10FFFF must not scan/return unrelated higher-letter entries.
+    entries_u = [
+        SymbolEntry("AA", "Alpha A", 1, ("aa\U0010ffff", "alpha")),
+        SymbolEntry("AB", "Beta Corp", 2, ("ab", "beta")),
+        SymbolEntry("ZZ", "Zeta Corp", 3, ("\U0010ffff\U0010ffff", "zeta")),
+    ]
+    idx_u = SymbolIndex(entries_u)
+    for q in ("aa\U0010ffff", "\U0010ffff", "\U0010ffff\U0010ffff"):
+        for lim in (1, 2, 8):
+            got = [(h.symbol, h.name) for h in idx_u.search(q, limit=lim)]
+            expected = _brute_force_search(entries_u, q, limit=lim)
+            assert got == expected, f"q={q!r} lim={lim}: {got} != {expected}"

@@ -107,10 +107,17 @@ class SymbolHit:
     name: str
 
 
-def _prefix_upper(prefix: str) -> str:
-    """Exclusive lexicographic upper bound for strings starting with ``prefix``."""
-    last = ord(prefix[-1])
-    return prefix[:-1] + chr(last + 1) if last < 0x10FFFF else prefix + "\U0010ffff"
+def _prefix_upper(prefix: str) -> str | None:
+    """Exclusive lexicographic upper bound for strings starting with ``prefix``.
+
+    Returns ``None`` only when every code unit in ``prefix`` is ``U+10FFFF``.
+    """
+    end = len(prefix)
+    while end > 0 and ord(prefix[end - 1]) == 0x10FFFF:
+        end -= 1
+    if end == 0:
+        return None
+    return prefix[: end - 1] + chr(ord(prefix[end - 1]) + 1)
 
 
 class SymbolIndex:
@@ -271,8 +278,8 @@ class SymbolIndex:
         top: list[tuple[int, str, int]],
         limit: int,
         tau_score: int | None,
-        tau_pos: int,
-    ) -> tuple[int | None, int]:
+        tau_sym: str,
+    ) -> tuple[int | None, str]:
         """Scan a rank-ordered posting list, stopping once rank exceeds ``tau_score``."""
         order_rank = self._order_rank
         order_sym = self._order_sym
@@ -280,20 +287,21 @@ class SymbolIndex:
             if pos in seen:
                 continue
             r = order_rank[pos]
-            if tau_score is not None and (r > tau_score or (r == tau_score and pos >= tau_pos)):
+            sym = order_sym[pos]
+            if tau_score is not None and (r > tau_score or (r == tau_score and sym >= tau_sym)):
                 break
             seen.add(pos)
-            item = (r, order_sym[pos], pos)
+            item = (r, sym, pos)
             if len(top) < limit:
                 top.append(item)
                 if len(top) == limit:
                     top.sort()
-                    tau_score, _, tau_pos = top[-1]
+                    tau_score, tau_sym, _ = top[-1]
             else:
                 top[-1] = item
                 top.sort()
-                tau_score, _, tau_pos = top[-1]
-        return tau_score, tau_pos
+                tau_score, tau_sym, _ = top[-1]
+        return tau_score, tau_sym
 
     def search(self, q: str, limit: int = 8) -> list[SymbolHit]:
         """Rank matches for ``q`` by market cap, with a bounded bonus for an exact
@@ -326,26 +334,28 @@ class SymbolIndex:
         seen: set[int] = set()
         top: list[tuple[int, str, int]] = []
         tau_score: int | None = None
-        tau_pos = -1
+        tau_sym = ""
 
         # 1. Exact symbol matches in O(1) — evaluated before prefix scans so
-        # non-exact scans can prune strictly against ``tau_score``.
+        # non-exact scans can prune strictly against ``(tau_score, tau_sym)``.
         if not self._dup_sym_to_pos:
             sym_to_pos = self._sym_to_pos
             for v in sym_variants:
                 pos = sym_to_pos.get(v)
                 if pos is not None and pos not in seen:
                     seen.add(pos)
-                    item = (order_rank[pos] - exact_bonus, order_sym[pos], pos)
+                    r = order_rank[pos] - exact_bonus
+                    sym = order_sym[pos]
+                    item = (r, sym, pos)
                     if len(top) < limit:
                         top.append(item)
                         if len(top) == limit:
                             top.sort()
-                            tau_score, _, tau_pos = top[-1]
-                    elif item[0] < tau_score or (item[0] == tau_score and pos < tau_pos):  # type: ignore[operator]
+                            tau_score, tau_sym, _ = top[-1]
+                    elif r < tau_score or (r == tau_score and sym < tau_sym):  # type: ignore[operator]
                         top[-1] = item
                         top.sort()
-                        tau_score, _, tau_pos = top[-1]
+                        tau_score, tau_sym, _ = top[-1]
         else:
             dup_map = self._dup_sym_to_pos
             for v in sym_variants:
@@ -353,16 +363,18 @@ class SymbolIndex:
                     if pos in seen:
                         continue
                     seen.add(pos)
-                    item = (order_rank[pos] - exact_bonus, order_sym[pos], pos)
+                    r = order_rank[pos] - exact_bonus
+                    sym = order_sym[pos]
+                    item = (r, sym, pos)
                     if len(top) < limit:
                         top.append(item)
                         if len(top) == limit:
                             top.sort()
-                            tau_score, _, tau_pos = top[-1]
-                    elif item[0] < tau_score or (item[0] == tau_score and pos < tau_pos):  # type: ignore[operator]
+                            tau_score, tau_sym, _ = top[-1]
+                    elif r < tau_score or (r == tau_score and sym < tau_sym):  # type: ignore[operator]
                         top[-1] = item
                         top.sort()
-                        tau_score, _, tau_pos = top[-1]
+                        tau_score, tau_sym, _ = top[-1]
 
         # 2. Symbol-prefix matches: O(1) rank-ordered bucket lookup for 1–2 char
         # prefixes, binary search on the sorted symbol table for 3+ chars.
@@ -376,35 +388,34 @@ class SymbolIndex:
             if lv <= 2:
                 plist = sym_b1.get(v) if lv == 1 else sym_b2.get(v)
                 if plist:
-                    tau_score, tau_pos = self._scan_ranked(
-                        plist, seen, top, limit, tau_score, tau_pos
+                    tau_score, tau_sym = self._scan_ranked(
+                        plist, seen, top, limit, tau_score, tau_sym
                     )
             else:
                 lo = bisect_left(sym_sorted, v)
                 upper = _prefix_upper(v)
-                hi = (
-                    bisect_left(sym_sorted, upper, lo) if ord(v[-1]) < 0x10FFFF else len(sym_sorted)
-                )
+                hi = bisect_left(sym_sorted, upper, lo) if upper is not None else len(sym_sorted)
                 for k in range(lo, hi):
                     pos = sym_pos[k]
                     if pos in seen:
                         continue
                     r = order_rank[pos]
+                    sym = order_sym[pos]
                     if tau_score is not None and (
-                        r > tau_score or (r == tau_score and pos >= tau_pos)
+                        r > tau_score or (r == tau_score and sym >= tau_sym)
                     ):
                         continue
                     seen.add(pos)
-                    item = (r, order_sym[pos], pos)
+                    item = (r, sym, pos)
                     if len(top) < limit:
                         top.append(item)
                         if len(top) == limit:
                             top.sort()
-                            tau_score, _, tau_pos = top[-1]
+                            tau_score, tau_sym, _ = top[-1]
                     else:
                         top[-1] = item
                         top.sort()
-                        tau_score, _, tau_pos = top[-1]
+                        tau_score, tau_sym, _ = top[-1]
 
         # 3. Company-name word-prefix matches: O(1) rank-ordered 1–2 char
         # bucket lookup, or binary search over the sorted vocabulary with
@@ -414,22 +425,18 @@ class SymbolIndex:
             if lw <= 2:
                 plist = self._word_b1.get(q_word) if lw == 1 else self._word_b2.get(q_word)
                 if plist:
-                    tau_score, tau_pos = self._scan_ranked(
-                        plist, seen, top, limit, tau_score, tau_pos
+                    tau_score, tau_sym = self._scan_ranked(
+                        plist, seen, top, limit, tau_score, tau_sym
                     )
             else:
                 vocab_sorted = self._vocab_sorted
                 lo = bisect_left(vocab_sorted, q_word)
                 upper = _prefix_upper(q_word)
-                hi = (
-                    bisect_left(vocab_sorted, upper, lo)
-                    if ord(q_word[-1]) < 0x10FFFF
-                    else len(vocab_sorted)
-                )
+                hi = bisect_left(vocab_sorted, upper, lo) if upper is not None else len(vocab_sorted)
                 v_post = self._vocab_postings
                 for k in range(lo, hi):
-                    tau_score, tau_pos = self._scan_ranked(
-                        v_post[k], seen, top, limit, tau_score, tau_pos
+                    tau_score, tau_sym = self._scan_ranked(
+                        v_post[k], seen, top, limit, tau_score, tau_sym
                     )
 
         top.sort()

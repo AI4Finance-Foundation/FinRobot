@@ -8,19 +8,17 @@ from openai import OpenAI
 from modules.retail_sentiment_client import format_retail_sentiment_for_prompt
 
 
-def _get_fallback_text(prompt_type: str, company_name: str) -> str:
-    """Returns fallback text when agent generation fails."""
-    fallbacks = {
-        "tagline": f"{company_name} demonstrates strong financial fundamentals with consistent revenue growth and solid profitability metrics. The company maintains a competitive position in its market segment through operational efficiency and strategic initiatives. Strong balance sheet metrics support continued value creation for shareholders.",
-        "company_overview": f"{company_name} operates as a prominent player in its industry sector, demonstrating consistent financial performance through strategic market positioning and operational excellence. The company has shown resilient growth patterns supported by strong demand dynamics and effective cost management strategies.",
-        "investment_overview": f"{company_name} has delivered solid financial performance in recent periods, supported by strong operational execution and favorable market conditions. Revenue growth has been driven by robust demand and strategic initiatives, while margin improvements reflect operational efficiency gains.",
-        "valuation_overview": f"{company_name} trades at reasonable valuation levels relative to its peer group, supported by strong fundamental metrics and growth prospects. The company's financial profile demonstrates consistent profitability and cash generation capabilities.",
-        "risks": "Key risks include: (1) Industry competition and market share pressure, (2) Regulatory changes affecting operations, (3) Economic downturns impacting demand, (4) Technology disruption risks, (5) Supply chain and operational challenges.",
-        "competitor_analysis": f"{company_name} demonstrates competitive positioning within its industry through consistent financial performance and strategic market positioning relative to key competitors in the sector.",
-        "major_takeaways": f"Revenue Growth: {company_name}'s revenue growth shows consistent performance trends.\n\nGross Profit Margin: {company_name}'s gross profit margins demonstrate operational effectiveness.\n\nSG&A Expense Margin: {company_name}'s SG&A expense management shows disciplined cost control.\n\nEBITDA Margin Stability: {company_name}'s EBITDA margin stability reflects strong underlying fundamentals.",
-        "news_summary": f"Recent news coverage for {company_name} reflects ongoing market interest and developments in the company's operations and strategic initiatives."
-    }
-    return fallbacks.get(prompt_type, f"{company_name} analysis for {prompt_type.replace('_', ' ')} section.")
+NOT_GENERATED = "could not be generated for this report. See the run log for the reason."
+
+
+def missing_section_text(prompt_type: str) -> str:
+    """Text for a section that no model wrote. It makes no statement about the company."""
+    return f"{prompt_type.replace('_', ' ').capitalize()} {NOT_GENERATED}"
+
+
+def is_missing_section(text: str) -> bool:
+    """Whether the text is the one returned by missing_section_text."""
+    return text.strip().endswith(NOT_GENERATED)
 
 
 # System prompts for each text section
@@ -103,8 +101,8 @@ def generate_text_section(data: Dict, prompt_type: str, api_key: str, company_na
     
     # Validate API key
     if not api_key:
-        print(f"⚠️ Warning: No API key provided. Using fallback text for '{prompt_type}'.")
-        return _get_fallback_text(prompt_type, company_name)
+        print(f"⚠️ Warning: No API key provided. '{prompt_type}' will not be generated.")
+        return missing_section_text(prompt_type)
     
     # Determine model to use
     default_model = "gpt-4o-mini"
@@ -122,7 +120,7 @@ def generate_text_section(data: Dict, prompt_type: str, api_key: str, company_na
         print(f"🤖 Using model: {default_model}")
     except Exception as e:
         print(f"⚠️ Warning: Could not create OpenAI client: {e}")
-        return _get_fallback_text(prompt_type, company_name)
+        return missing_section_text(prompt_type)
     
     # Get system prompt
     system_prompt = SYSTEM_PROMPTS.get(prompt_type, f"You are a financial analyst. Provide {prompt_type.replace('_', ' ')} analysis.")
@@ -149,11 +147,11 @@ def generate_text_section(data: Dict, prompt_type: str, api_key: str, company_na
             return generated_text
         else:
             print(f"⚠️ Warning: Empty response for '{prompt_type}'")
-            return _get_fallback_text(prompt_type, company_name)
+            return missing_section_text(prompt_type)
             
     except Exception as e:
         print(f"❌ Error generating '{prompt_type}': {e}")
-        return _get_fallback_text(prompt_type, company_name)
+        return missing_section_text(prompt_type)
 
 # Backward compatibility - keep old function signature
 def _query_openai(prompt: str, api_key: str) -> str:

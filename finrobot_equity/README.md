@@ -135,7 +135,7 @@ python finrobot_equity/core/src/create_equity_report.py \
 
 <p align="center"><i>Each section pairs figures computed from the FMP data — revenue/EBITDA trajectory, EPS against the P/E multiple — with the paragraph an agent wrote about them.</i></p>
 
-Step 1 is deterministic up to the last stage: the statements, ratios, forecasts, and peer multiples are computed from FMP data before any model is called. Step 2 can optionally re-run the narrative agents (`--enable-text-regeneration`) when a section fails validation.
+Step 1 is deterministic up to the last stage: the statements, ratios, forecasts, and peer multiples are computed from FMP data before any model is called. Step 2 can optionally re-run the narrative agents (`--enable-text-regeneration`) when a section fails validation. If a model call fails, the section says that it could not be generated, and the reason is in the run log.
 
 ### The agents
 

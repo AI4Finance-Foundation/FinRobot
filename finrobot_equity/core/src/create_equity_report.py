@@ -30,7 +30,7 @@ from modules.chart_generator import (
 from modules.market_data_api import get_comprehensive_company_metrics, get_technical_indicators
 
 # Import the single, unified text generation function
-from modules.text_generator_agents import generate_text_section
+from modules.text_generator_agents import generate_text_section, is_missing_section, missing_section_text
 
 # 新增模块导入
 from modules.enhanced_chart_generator import EnhancedChartGenerator, ChartConfig
@@ -192,7 +192,8 @@ def validate_and_fix_text_content(text_content: str, text_type: str, company_nam
 
 def regenerate_text_if_needed(text_content: str, text_type: str, company_name: str, company_ticker: str, 
                              analysis_df: pd.DataFrame, peer_ebitda_df: pd.DataFrame, 
-                             peer_ev_ebitda_df: pd.DataFrame, api_key: str = None) -> str:
+                             peer_ev_ebitda_df: pd.DataFrame, api_key: str = None,
+                             base_url: str = None, model: str = None) -> str:
     """Generate text content using AI, calling the single unified function."""
     
     # This function now handles all text types through the same logic if regeneration is enabled.
@@ -212,8 +213,14 @@ def regenerate_text_if_needed(text_content: str, text_type: str, company_name: s
                 text_type, 
                 api_key, 
                 company_name, 
-                company_ticker
+                company_ticker,
+                base_url=base_url,
+                model=model
             )
+
+            if is_missing_section(generated_text):
+                print(f"❌ '{text_type}' could not be regenerated, using original content from file.")
+                return validate_and_fix_text_content(text_content, text_type, company_name, company_ticker) or generated_text
             
             # Basic validation of the generated content
             if generated_text and len(generated_text.strip()) > 50:
@@ -231,7 +238,8 @@ def regenerate_text_if_needed(text_content: str, text_type: str, company_name: s
     return validate_and_fix_text_content(text_content, text_type, company_name, company_ticker)
 
 
-def process_text_content(args, analysis_df, peer_ebitda_df, peer_ev_ebitda_df, openai_api_key):
+def process_text_content(args, analysis_df, peer_ebitda_df, peer_ev_ebitda_df, openai_api_key,
+                         openai_base_url=None, openai_model=None):
     """Process all text content with enhanced AI generation for competitor analysis and takeaways."""
     
     print("📖 Loading and processing text content...")
@@ -270,21 +278,20 @@ def process_text_content(args, analysis_df, peer_ebitda_df, peer_ev_ebitda_df, o
                 print(f"⚠️ Detected CSV data in {text_type}, forcing AI regeneration...")
                 processed_texts[text_type] = regenerate_text_if_needed(
                     raw_content or "", text_type, args.company_name, args.company_ticker,
-                    analysis_df, peer_ebitda_df, peer_ev_ebitda_df, openai_api_key
+                    analysis_df, peer_ebitda_df, peer_ev_ebitda_df, openai_api_key,
+                    openai_base_url, openai_model
                 )
             # If no API key, provide a fallback
             elif is_csv_data:
-                print(f"⚠️ CSV data detected in {text_type} but no API key available, using fallback...")
-                if text_type == "competitor_analysis":
-                    processed_texts[text_type] = f"{args.company_name} demonstrates competitive positioning within its industry sector through consistent financial performance and strategic market positioning relative to key competitors."
-                else:  # major_takeaways
-                    processed_texts[text_type] = f"Revenue Growth: {args.company_name}'s revenue growth shows consistent performance trends.\n\nGross Profit Margin: {args.company_name}'s gross profit margins demonstrate operational effectiveness.\n\nSG&A Expense Margin: {args.company_name}'s SG&A expense management shows disciplined cost control.\n\nEBITDA Margin Stability: {args.company_name}'s EBITDA margin stability reflects strong underlying fundamentals."
+                print(f"⚠️ CSV data detected in {text_type} but no API key available")
+                processed_texts[text_type] = missing_section_text(text_type)
             else:
                 # Regular flow for non-CSV data
                 if args.enable_text_regeneration and openai_api_key:
                     processed_texts[text_type] = regenerate_text_if_needed(
                         raw_content or "", text_type, args.company_name, args.company_ticker,
-                        analysis_df, peer_ebitda_df, peer_ev_ebitda_df, openai_api_key
+                        analysis_df, peer_ebitda_df, peer_ev_ebitda_df, openai_api_key,
+                        openai_base_url, openai_model
                     )
                 else:
                     processed_texts[text_type] = validate_and_fix_text_content(
@@ -295,7 +302,8 @@ def process_text_content(args, analysis_df, peer_ebitda_df, peer_ev_ebitda_df, o
             if args.enable_text_regeneration and openai_api_key:
                 processed_texts[text_type] = regenerate_text_if_needed(
                     raw_content or "", text_type, args.company_name, args.company_ticker,
-                    analysis_df, peer_ebitda_df, peer_ev_ebitda_df, openai_api_key
+                    analysis_df, peer_ebitda_df, peer_ev_ebitda_df, openai_api_key,
+                    openai_base_url, openai_model
                 )
             else:
                 processed_texts[text_type] = validate_and_fix_text_content(
@@ -379,13 +387,16 @@ def main():
     print(f"HTML reports will be saved to: {output_dir}")
 
     # --- Load configuration and API key ---
-    openai_api_key = None
+    openai_api_key = openai_base_url = openai_model = None
     try:
         config = load_config(args.config_file)
         fmp_api_key = get_api_key(config, "API_KEYS", "fmp_api_key")
         if args.enable_text_regeneration:
             try:
                 openai_api_key = get_api_key(config, "API_KEYS", "openai_api_key")
+                # Same provider and model as the first step; both settings are optional
+                openai_base_url = config.get("API_KEYS", "openai_base_url", fallback=None)
+                openai_model = config.get("API_KEYS", "openai_model", fallback=None)
                 print("✅ OpenAI API key loaded for text regeneration")
             except Exception as e:
                 print(f"⚠️ Warning: OpenAI API key not available: {e}")
@@ -465,7 +476,8 @@ def main():
     peer_ev_ebitda_df = load_analysis_csv(args.peer_ev_ebitda_csv) if args.peer_ev_ebitda_csv else pd.DataFrame()
 
     # Process text content with AI enhancement
-    processed_texts = process_text_content(args, analysis_df, peer_ebitda_df, peer_ev_ebitda_df, openai_api_key)
+    processed_texts = process_text_content(args, analysis_df, peer_ebitda_df, peer_ev_ebitda_df, openai_api_key,
+                                           openai_base_url, openai_model)
     
     # Fix stale dates in cached text (e.g. "June 2024" → actual report date)
     import re as _re

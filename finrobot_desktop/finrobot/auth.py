@@ -10,7 +10,10 @@ The Tauri shell mints a random token at launch, hands it to the sidecar via
 ``FINROBOT_CAPABILITY_TOKEN`` and to the WebView via a Tauri command; the
 WebView attaches it to every request. A process that can reach loopback but
 cannot read our environment or drive the WebView's in-process IPC cannot
-obtain the token.
+obtain the token. No response carries the token: the auth-exempt ``/health``
+only returns ``HMAC-SHA256(token, nonce)`` for a caller-supplied nonce, which
+lets the shell confirm it is talking to its own child without revealing the
+token.
 
 When the env var is unset the middleware is a no-op. That keeps the browser
 dev loop (``finrobot serve`` + Vite, no token) and the in-process test harness
@@ -35,7 +38,8 @@ __all__ = ["CAPABILITY_TOKEN_ENV", "CapabilityAuthMiddleware"]
 
 # Unauthenticated paths. ``/health`` is polled by the Tauri shell's readiness
 # loop (a bare ureq GET with no token) before the WebView — and hence the
-# token — exists, so it must stay open even when auth is enforced.
+# token — exists, so it must stay open even when auth is enforced. It never
+# returns the token, only an HMAC proof over the shell's nonce (see server.py).
 _EXEMPT_PATHS = frozenset({"/health"})
 
 _BEARER_PREFIX = "Bearer "

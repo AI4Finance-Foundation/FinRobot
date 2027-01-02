@@ -240,6 +240,9 @@
                         <button type="button" @click="form.enable_enhanced_news = !form.enable_enhanced_news" class="py-1.5 px-2 rounded-lg text-[10px] font-medium border transition-all duration-200 flex items-center justify-center gap-1" :class="form.enable_enhanced_news ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/50' : 'bg-white/5 text-slate-500 border-transparent hover:bg-white/10'">
                             <span class="w-1 h-1 rounded-full" :class="form.enable_enhanced_news ? 'bg-cyan-400' : 'bg-slate-600'"></span>News+
                         </button>
+                        <button type="button" @click="form.enable_web_news_fallback = !form.enable_web_news_fallback" :aria-pressed="form.enable_web_news_fallback" title="Search the web for news and SEC filings if FMP returns no news (requires WebRouter)" class="py-1.5 px-2 rounded-lg text-[10px] font-medium border transition-all duration-200 flex items-center justify-center gap-1" :class="form.enable_web_news_fallback ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/50' : 'bg-white/5 text-slate-500 border-transparent hover:bg-white/10'">
+                            <span class="w-1 h-1 rounded-full" :class="form.enable_web_news_fallback ? 'bg-cyan-400' : 'bg-slate-600'"></span>Web News Fallback
+                        </button>
                         <button type="button" @click="form.enable_enhanced_charts = !form.enable_enhanced_charts" class="py-1.5 px-2 rounded-lg text-[10px] font-medium border transition-all duration-200 flex items-center justify-center gap-1" :class="form.enable_enhanced_charts ? 'bg-pink-500/20 text-pink-300 border-pink-500/50' : 'bg-white/5 text-slate-500 border-transparent hover:bg-white/10'">
                             <span class="w-1 h-1 rounded-full" :class="form.enable_enhanced_charts ? 'bg-pink-400' : 'bg-slate-600'"></span>Charts+
                         </button>
@@ -500,6 +503,7 @@
                         enable_sensitivity_analysis: false,
                         enable_catalyst_analysis: false,
                         enable_enhanced_news: false,
+                        enable_web_news_fallback: false,
                         enable_enhanced_charts: false,
                         enable_valuation_analysis: false
                     },

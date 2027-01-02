@@ -683,7 +683,8 @@ def solve_for_implied_wacc(
     """
     tg = tg_override if tg_override is not None else inputs.terminal_growth_rate
 
-    lo, hi = bracket
+    orig_lo, hi = bracket
+    lo = orig_lo
     # tg < wacc constraint — clip bracket lower bound
     if lo <= tg:
         lo = tg + 0.001
@@ -706,6 +707,20 @@ def solve_for_implied_wacc(
             f"Steady-state terminal FCF is non-positive ({terminal_fcf:.3g}); the Gordon "
             "perpetuity is undefined — DCF is not applicable, use relative valuation instead."
         )
+
+    if lo >= hi:
+        return {
+            "target_price": target_price,
+            "terminal_growth": tg,
+            "horizon_years": n,
+            "bracket": [orig_lo, hi],
+            "price_at_lo": 0.0,
+            "price_at_hi": 0.0,
+            "implied_wacc": None,
+            "computed_price": None,
+            "iterations": 0,
+            "reason_code": ReverseSolveReason.OUT_OF_WACC_RANGE,
+        }
 
     def _price_at(wacc: float) -> float:
         pv_fcf: float = sum(f / (1 + wacc) ** (i + 1 - offset) for i, f in enumerate(fcfs))
@@ -842,26 +857,28 @@ def solve_for_implied_horizon(
     base["price_at_lo"] = p_lo
     base["price_at_hi"] = p_hi
 
-    # Price is monotonically increasing in horizon (longer high-growth window ⇒
-    # more value). Target outside [p_lo, p_hi] ⇒ no horizon in range justifies it.
-    if not (p_lo <= target_price <= p_hi):
-        # Price is monotonically increasing in horizon: above the longest-window
-        # price ⇒ growth too low for any window to reach the target; below the
-        # shortest-window price ⇒ already implied by <1y.
-        reason = (
-            ReverseSolveReason.TARGET_ABOVE_RANGE
-            if target_price > p_hi
-            else ReverseSolveReason.TARGET_BELOW_RANGE
-        )
+    # Implied price is typically increasing in horizon (longer high-growth window
+    # ⇒ more value), but can decrease when growth_rate < terminal_growth or when
+    # explicit-year FCF is negative while steady-state terminal FCF is positive.
+    # Compare against the full [min, max] span so decreasing and non-monotonic
+    # curves remain solvable and emit accurate above/below reason codes.
+    p_min = min(p for _, p in prices)
+    p_max = max(p for _, p in prices)
+    if target_price < p_min:
         return {
             **base,
-            "reason_code": reason,
+            "reason_code": ReverseSolveReason.TARGET_BELOW_RANGE,
+        }
+    if target_price > p_max:
+        return {
+            **base,
+            "reason_code": ReverseSolveReason.TARGET_ABOVE_RANGE,
         }
 
     # Linear-interpolate the fractional horizon between the two bracketing years.
     implied = float(prices[-1][0])
     for (h0, p0), (h1, p1) in zip(prices, prices[1:]):
-        if p0 <= target_price <= p1:
+        if (p0 <= target_price <= p1) or (p1 <= target_price <= p0):
             implied = h0 + (target_price - p0) / (p1 - p0) * (h1 - h0) if p1 != p0 else float(h0)
             break
     return {

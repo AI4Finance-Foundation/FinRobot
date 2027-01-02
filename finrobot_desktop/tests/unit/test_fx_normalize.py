@@ -243,11 +243,15 @@ def _fd(
     income_tax_expense: float | None = 4e9,
     interest_expense: float | None = 1e9,
     da: float | None = 5e9,
+    capital_expenditure: float | None = None,
     total_debt: float = 10e9,
     total_cash: float = 5e9,
     market_cap: float = 500e9,
     current_price: float = 100.0,
     enterprise_value: float | None = None,
+    ebitda_operating: float | None = None,
+    ebitda_reported: float | None = None,
+    book_value_per_share: float | None = None,
 ) -> FinancialData:
     return FinancialData(
         ticker="X",
@@ -260,6 +264,7 @@ def _fd(
             income_tax_expense=income_tax_expense,
             interest_expense=interest_expense,
             depreciation_amortization=da,
+            capital_expenditure=capital_expenditure,
         ),
         balance=BalanceSheet(total_debt=total_debt, total_cash=total_cash),
         market=MarketData(
@@ -270,7 +275,12 @@ def _fd(
             price_52w_low=current_price * 0.8,
             beta=1.1,
         ),
-        valuation=ValuationMetrics(enterprise_value=enterprise_value),
+        valuation=ValuationMetrics(
+            enterprise_value=enterprise_value,
+            ebitda_operating=ebitda_operating,
+            ebitda_reported=ebitda_reported,
+            book_value_per_share=book_value_per_share,
+        ),
         reporting_currency=reporting_currency,
         quote_currency=quote_currency,
     )
@@ -506,3 +516,89 @@ class TestRateValidation:
         normalize_company_to_usd(
             company, reporting_fx_rate_to_usd=-9.9, quote_fx_rate_to_usd=float("nan")
         )
+
+
+class TestFinancialDataReportingCurrencyCompleteness:
+    """Every reporting-currency monetary field on FinancialData must scale by
+    reporting_fx_rate_to_usd, and cross-currency EV multiples must be dropped."""
+
+    def test_capital_expenditure_scaled_and_ratio_invariant(self):
+        """income.capital_expenditure is in reporting currency; leaving it unscaled
+        while income.revenue converts to USD corrupts dcf_seed's ttm_capex_pct
+        (capex / revenue) by ~32x for TWD issuers."""
+        rate = 0.0313
+        fd = _fd(
+            reporting_currency="TWD",
+            quote_currency="USD",
+            revenue=2_500_000e6,
+            capital_expenditure=900_000e6,
+        )
+        result = normalize_financialdata_to_usd(fd, rate, 1.0)
+        assert result.income.capital_expenditure is not None
+        assert math.isclose(result.income.capital_expenditure, 900_000e6 * rate, rel_tol=1e-9)
+        pre_ratio = fd.income.capital_expenditure / fd.income.revenue
+        post_ratio = result.income.capital_expenditure / result.income.revenue
+        assert math.isclose(pre_ratio, post_ratio, rel_tol=1e-9)
+
+    def test_none_capital_expenditure_stays_none(self):
+        fd = _fd(reporting_currency="TWD", quote_currency="USD", capital_expenditure=None)
+        result = normalize_financialdata_to_usd(fd, 0.0313, 1.0)
+        assert result.income.capital_expenditure is None
+
+    def test_valuation_reporting_monetary_fields_scaled(self):
+        """ebitda_operating, ebitda_reported, and book_value_per_share are all
+        reporting-currency monetary fields on ValuationMetrics."""
+        rate = 0.0313
+        fd = _fd(
+            reporting_currency="TWD",
+            quote_currency="USD",
+            ebitda_operating=1_900_000e6,
+            ebitda_reported=2_000_000e6,
+            book_value_per_share=500.0,  # TWD/share
+        )
+        result = normalize_financialdata_to_usd(fd, rate, 1.0)
+        assert result.valuation.ebitda_operating is not None
+        assert result.valuation.ebitda_reported is not None
+        assert result.valuation.book_value_per_share is not None
+        assert math.isclose(result.valuation.ebitda_operating, 1_900_000e6 * rate, rel_tol=1e-9)
+        assert math.isclose(result.valuation.ebitda_reported, 2_000_000e6 * rate, rel_tol=1e-9)
+        assert math.isclose(result.valuation.book_value_per_share, 500.0 * rate, rel_tol=1e-9)
+
+    def test_none_valuation_reporting_fields_stay_none(self):
+        fd = _fd(
+            reporting_currency="TWD",
+            quote_currency="USD",
+            ebitda_operating=None,
+            ebitda_reported=None,
+            book_value_per_share=None,
+        )
+        result = normalize_financialdata_to_usd(fd, 0.0313, 1.0)
+        assert result.valuation.ebitda_operating is None
+        assert result.valuation.ebitda_reported is None
+        assert result.valuation.book_value_per_share is None
+
+    def test_adr_drops_cached_ev_multiples_when_currencies_mismatched(self):
+        """When reporting_currency != quote_currency, any pre-existing EV-based
+        multiples (ev_ebitda, ev_ebitda_reported, ev_revenue) may mix quote-ccy
+        EV with reporting-ccy fundamentals and must be dropped like enterprise_value."""
+        fd = _fd(reporting_currency="TWD", quote_currency="USD")
+        fd.valuation.ev_ebitda = 15.0
+        fd.valuation.ev_ebitda_reported = 14.5
+        fd.valuation.ev_revenue = 6.0
+        result = normalize_financialdata_to_usd(fd, 0.0313, 1.0)
+        assert result.valuation.ev_ebitda is None
+        assert result.valuation.ev_ebitda_reported is None
+        assert result.valuation.ev_revenue is None
+
+    def test_local_listing_preserves_dimensionless_ev_multiples(self):
+        """When reporting_currency == quote_currency (single-currency foreign listing),
+        EV-based multiples are internally consistent dimensionless ratios and stay intact."""
+        rate = 0.0313
+        fd = _fd(reporting_currency="TWD", quote_currency="TWD")
+        fd.valuation.ev_ebitda = 18.0
+        fd.valuation.ev_ebitda_reported = 17.5
+        fd.valuation.ev_revenue = 7.2
+        result = normalize_financialdata_to_usd(fd, rate, rate)
+        assert result.valuation.ev_ebitda == 18.0
+        assert result.valuation.ev_ebitda_reported == 17.5
+        assert result.valuation.ev_revenue == 7.2

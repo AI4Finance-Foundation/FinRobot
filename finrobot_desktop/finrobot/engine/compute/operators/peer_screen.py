@@ -585,17 +585,22 @@ def screen_peers(
         remaining.append(sym)
 
     # Hash-indexed O(N) issuer grouping preserving exact representative-first
-    # equivalence of _same_issuer():
-    #   - Named groups (rep has non-empty norm_name): looked up by incoming
-    #     named candidates in named_groups[norm_name] within mcap ratio tol.
-    #   - Unnamed groups (rep has empty norm_name): looked up by incoming
-    #     named candidates in unnamed_groups[base] within mcap ratio tol.
-    #   - All groups (named + unnamed): looked up by incoming unnamed
-    #     candidates in groups_by_base[base] within mcap ratio tol.
-    named_groups: dict[str, list[tuple[float, list[str]]]] = {}
-    unnamed_groups: dict[str, list[tuple[float, list[str]]]] = {}
-    groups_by_base: dict[str, list[tuple[float, list[str]]]] = {}
+    # insertion-order equivalence of _same_issuer():
+    #   - Every newly created group gets a monotonically increasing group_id.
+    #   - Named groups (rep has non-empty norm_name) are indexed in
+    #     named_groups[norm_name] in ascending group_id order.
+    #   - Unnamed groups (rep has empty norm_name) are indexed in
+    #     unnamed_groups[base] in ascending group_id order.
+    #   - All groups (named + unnamed) are indexed in groups_by_base[base] in
+    #     ascending group_id order.
+    # For an incoming named candidate, both named_groups[nm] and
+    # unnamed_groups[base] are checked and the compatible match with the smaller
+    # group_id wins — matching the earliest-created group in insertion order.
+    named_groups: dict[str, list[tuple[int, float, list[str]]]] = {}
+    unnamed_groups: dict[str, list[tuple[int, float, list[str]]]] = {}
+    groups_by_base: dict[str, list[tuple[int, float, list[str]]]] = {}
     multi_member_groups: list[list[str]] = []
+    next_group_id = 0
 
     for sym in remaining:
         mcap = quotes[sym][0]
@@ -604,33 +609,50 @@ def screen_peers(
         matched_group: list[str] | None = None
 
         if nm:
+            named_gid: int | None = None
+            named_grp: list[str] | None = None
             nbuckets = named_groups.get(nm)
             if nbuckets is not None:
-                for rep_mcap, grp in nbuckets:
+                for gid, rep_mcap, grp in nbuckets:
                     lo, hi = (mcap, rep_mcap) if mcap <= rep_mcap else (rep_mcap, mcap)
                     if hi / lo <= tol:
-                        grp.append(sym)
-                        matched_group = grp
+                        named_gid = gid
+                        named_grp = grp
                         break
-            if matched_group is None:
-                ubuckets = unnamed_groups.get(base)
-                if ubuckets is not None:
-                    for rep_mcap, grp in ubuckets:
-                        lo, hi = (mcap, rep_mcap) if mcap <= rep_mcap else (rep_mcap, mcap)
-                        if hi / lo <= tol:
-                            grp.append(sym)
-                            matched_group = grp
-                            break
-            if matched_group is None:
+
+            unnamed_gid: int | None = None
+            unnamed_grp: list[str] | None = None
+            ubuckets = unnamed_groups.get(base)
+            if ubuckets is not None:
+                for gid, rep_mcap, grp in ubuckets:
+                    lo, hi = (mcap, rep_mcap) if mcap <= rep_mcap else (rep_mcap, mcap)
+                    if hi / lo <= tol:
+                        unnamed_gid = gid
+                        unnamed_grp = grp
+                        break
+
+            if (
+                named_gid is not None
+                and named_grp is not None
+                and (unnamed_gid is None or named_gid < unnamed_gid)
+            ):
+                named_grp.append(sym)
+                matched_group = named_grp
+            elif unnamed_grp is not None:
+                unnamed_grp.append(sym)
+                matched_group = unnamed_grp
+            else:
                 grp = [sym]
-                named_groups.setdefault(nm, []).append((mcap, grp))
-                groups_by_base.setdefault(base, []).append((mcap, grp))
-            elif len(matched_group) == 2:
+                named_groups.setdefault(nm, []).append((next_group_id, mcap, grp))
+                groups_by_base.setdefault(base, []).append((next_group_id, mcap, grp))
+                next_group_id += 1
+
+            if matched_group is not None and len(matched_group) == 2:
                 multi_member_groups.append(matched_group)
         else:
             bbuckets = groups_by_base.get(base)
             if bbuckets is not None:
-                for rep_mcap, grp in bbuckets:
+                for _gid, rep_mcap, grp in bbuckets:
                     lo, hi = (mcap, rep_mcap) if mcap <= rep_mcap else (rep_mcap, mcap)
                     if hi / lo <= tol:
                         grp.append(sym)
@@ -638,8 +660,9 @@ def screen_peers(
                         break
             if matched_group is None:
                 grp = [sym]
-                unnamed_groups.setdefault(base, []).append((mcap, grp))
-                groups_by_base.setdefault(base, []).append((mcap, grp))
+                unnamed_groups.setdefault(base, []).append((next_group_id, mcap, grp))
+                groups_by_base.setdefault(base, []).append((next_group_id, mcap, grp))
+                next_group_id += 1
             elif len(matched_group) == 2:
                 multi_member_groups.append(matched_group)
 

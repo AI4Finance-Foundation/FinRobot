@@ -360,6 +360,38 @@ def test_unnamed_representative_first_cross_interaction_exact() -> None:
     assert "RYCL" in opt.tickers
 
 
+def test_unnamed_before_named_insertion_order_parity() -> None:
+    """When an unnamed group is created before a named group sharing a later candidate's
+    normalized name and base symbol, the earlier unnamed group must win insertion-order
+    representative-first matching (RY.TO -> RBC.L -> RY counterexample)."""
+    payload = {
+        "profile": {
+            "company_name": "Target Corp",
+            "sector": "Financials",
+            "industry": "Banks",
+            "market_cap": 200_000_000_000.0,
+        },
+        "industry_screen": ["RY.TO", "RBC.L", "RY"],
+        "stock_peers": [],
+        "sector_screen": [],
+        "quotes": {
+            "RY.TO": {"market_cap": 100_000_000_000.0, "pe": 12.0},
+            "RBC.L": {"market_cap": 100_000_000_000.0, "pe": 13.0},
+            "RY": {"market_cap": 100_000_000_000.0, "pe": 12.5},
+        },
+        "names": {
+            "RY.TO": "",
+            "RBC.L": "ROYAL",
+            "RY": "ROYAL",
+        },
+    }
+    opt = screen_peers(payload, "TGT")
+    ref = _reference_screen_peers_nested(payload, "TGT")
+    assert opt.model_dump() == ref.model_dump()
+    assert set(opt.tickers) == {"RY", "RBC.L"}
+    assert opt.dropped_duplicate == ["RY.TO"]
+
+
 def test_same_name_multiple_mcap_buckets_above_ratio_tolerance() -> None:
     """Same normalized name separated by >3x market cap stays in distinct buckets,
     while intermediate caps attach to the first compatible representative."""

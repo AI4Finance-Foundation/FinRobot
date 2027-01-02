@@ -6,6 +6,7 @@ Integration tests (marked @pytest.mark.integration) hit real yfinance.
 import time
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -271,6 +272,197 @@ class TestFetchPriceRange:
         ):
             with pytest.raises(ProviderError, match="no bars"):
                 await provider.fetch("AAPL", "price_range", start="1990-01-01", end="1990-01-02")
+
+    @pytest.mark.asyncio
+    async def test_price_range_multiindex_and_non_finite_close_filtering(self):
+        """MultiIndex columns are flattened without mutating caller DataFrame, and
+        rows with NaN / ±Inf / None / pd.NA close are skipped identically to iterrows."""
+        idx = pd.DatetimeIndex(
+            [
+                pd.Timestamp("2024-01-02 20:00", tz="America/New_York"),
+                pd.Timestamp("2024-01-03 09:30", tz="America/New_York"),
+                pd.Timestamp("2024-01-04 16:00", tz="America/New_York"),
+                pd.Timestamp("2024-01-05 16:00", tz="America/New_York"),
+                pd.Timestamp("2024-01-08 16:00", tz="America/New_York"),
+                pd.Timestamp("2024-01-09 16:00", tz="America/New_York"),
+            ]
+        )
+        base_df = pd.DataFrame(
+            {
+                "Open": [100.0, 101.0, 102.0, 103.0, 104.0, 105.0],
+                "High": [101.0, 102.0, 103.0, 104.0, 105.0, 106.0],
+                "Low": [99.0, 100.0, 101.0, 102.0, 103.0, 104.0],
+                "Close": [100.5, np.nan, 102.5, np.inf, -np.inf, 105.5],
+                "Volume": [1_000_000, 2_000_000, 3_000_000, 4_000_000, 5_000_000, 6_000_000],
+            },
+            index=idx,
+        )
+        mi_df = pd.concat({"AAPL": base_df}, axis=1).swaplevel(0, 1, axis=1)
+        orig_cols = list(mi_df.columns)
+
+        provider = YFinanceProvider()
+        with patch("finrobot.engine.data.providers.yfinance_provider._CALL_DELAY", 0.0):
+            mock_ticker = _make_mock_ticker(VALID_INFO, history=mi_df)
+            with patch(
+                "finrobot.engine.data.providers.yfinance_provider.yf.Ticker",
+                return_value=mock_ticker,
+            ):
+                result = await provider.fetch(
+                    "AAPL", "price_range", start="2024-01-01", end="2024-01-10", interval="1h"
+                )
+
+        assert list(mi_df.columns) == orig_cols  # caller DataFrame not mutated
+        bars = result.data["bars"]
+        assert bars == [
+            {
+                "date": "2024-01-02",
+                "open": 100.0,
+                "high": 101.0,
+                "low": 99.0,
+                "close": 100.5,
+                "volume": 1_000_000.0,
+            },
+            {
+                "date": "2024-01-04",
+                "open": 102.0,
+                "high": 103.0,
+                "low": 101.0,
+                "close": 102.5,
+                "volume": 3_000_000.0,
+            },
+            {
+                "date": "2024-01-09",
+                "open": 105.0,
+                "high": 106.0,
+                "low": 104.0,
+                "close": 105.5,
+                "volume": 6_000_000.0,
+            },
+        ]
+        assert all(
+            type(b[k]) is float for b in bars for k in ("open", "high", "low", "close", "volume")
+        )
+
+    @pytest.mark.asyncio
+    async def test_price_range_object_dtype_and_all_non_finite(self):
+        """Object-dtype Close with None/pd.NA/inf skips invalid bars; all-invalid raises ProviderError."""
+        idx = pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"])
+        df_obj = pd.DataFrame(
+            {
+                "Open": [10, 20, 30, 40],
+                "High": [12, 22, 32, 42],
+                "Low": [9, 19, 29, 39],
+                "Close": pd.Series([10.5, None, float("inf"), 40.5], index=idx, dtype=object),
+                "Volume": [100, 200, 300, 400],
+            },
+            index=idx,
+        )
+        provider = YFinanceProvider()
+        with patch("finrobot.engine.data.providers.yfinance_provider._CALL_DELAY", 0.0):
+            mock_ticker = _make_mock_ticker(VALID_INFO, history=df_obj)
+            with patch(
+                "finrobot.engine.data.providers.yfinance_provider.yf.Ticker",
+                return_value=mock_ticker,
+            ):
+                res = await provider.fetch(
+                    "AAPL", "price_range", start="2024-01-01", end="2024-01-06"
+                )
+        assert [b["date"] for b in res.data["bars"]] == ["2024-01-02", "2024-01-05"]
+        assert res.data["bars"][0]["open"] == 10.0
+
+        df_all_nan = df_obj.copy()
+        df_all_nan["Close"] = np.nan
+        with patch("finrobot.engine.data.providers.yfinance_provider._CALL_DELAY", 0.0):
+            mock_ticker2 = _make_mock_ticker(VALID_INFO, history=df_all_nan)
+            with patch(
+                "finrobot.engine.data.providers.yfinance_provider.yf.Ticker",
+                return_value=mock_ticker2,
+            ):
+                with pytest.raises(ProviderError, match="no bars"):
+                    await provider.fetch(
+                        "AAPL", "price_range", start="2024-01-01", end="2024-01-06"
+                    )
+
+    @pytest.mark.asyncio
+    async def test_missing_column_maps_to_provider_error(self):
+        """Missing OHLCV column raises KeyError -> mapped to ProviderError (same as iterrows)."""
+        bad_df = pd.DataFrame(
+            {"Open": [100.0], "High": [101.0], "Low": [99.0], "Volume": [1000]},
+            index=pd.to_datetime(["2024-01-02"]),
+        )
+        provider = YFinanceProvider()
+        with patch("finrobot.engine.data.providers.yfinance_provider._CALL_DELAY", 0.0):
+            mock_ticker = _make_mock_ticker(VALID_INFO, history=bad_df)
+            with patch(
+                "finrobot.engine.data.providers.yfinance_provider.yf.Ticker",
+                return_value=mock_ticker,
+            ):
+                with pytest.raises(ProviderError):
+                    await provider.fetch(
+                        "AAPL", "price_range", start="2024-01-01", end="2024-01-03"
+                    )
+
+    @pytest.mark.asyncio
+    async def test_fetch_price_skips_non_finite_and_matches_oracle(self):
+        """_fetch_price matches iterrows() oracle across NaN, ±Inf, and tz-aware dates."""
+        from finrobot.engine.data.providers.yfinance_provider import _safe_float
+
+        rng = np.random.default_rng(7)
+        idx = pd.bdate_range("2024-01-02", periods=100, tz="Asia/Shanghai")
+        closes = 100.0 + np.cumsum(rng.normal(0, 1, 100))
+        closes[[0, 17, 42, 99]] = [np.nan, np.inf, -np.inf, np.nan]
+        df = pd.DataFrame(
+            {
+                "Open": closes - 0.5,
+                "High": closes + 0.5,
+                "Low": closes - 1.0,
+                "Close": closes,
+                "Volume": rng.integers(1000, 100000, 100),
+            },
+            index=idx,
+        )
+        expected = [
+            {
+                "date": str(dt.date()),
+                "open": row["Open"],
+                "high": row["High"],
+                "low": row["Low"],
+                "close": row["Close"],
+                "volume": row["Volume"],
+            }
+            for dt, row in df.iterrows()
+            if _safe_float(row["Close"]) is not None
+        ]
+        provider = YFinanceProvider()
+        mock_ticker = _make_mock_ticker(VALID_INFO, history=df)
+        with patch(
+            "finrobot.engine.data.providers.yfinance_provider.yf.Ticker",
+            return_value=mock_ticker,
+        ):
+            res = await provider.fetch("2330.TW", "price")
+        assert res.data["price_history"] == expected
+
+    def test_extract_ohlcv_bars_handles_duplicate_columns_and_none(self):
+        from finrobot.engine.data.providers.yfinance_provider import _extract_ohlcv_bars
+
+        assert _extract_ohlcv_bars(None, flatten_multiindex=True, cast_float=True) == []
+        idx = pd.to_datetime(["2024-01-02", "2024-01-03"])
+        df = pd.DataFrame(
+            {
+                "Open": [10.0, 11.0],
+                "High": [12.0, 13.0],
+                "Low": [9.0, 10.0],
+                "Close": [11.0, 12.0],
+                "Volume": [100, 200],
+            },
+            index=idx,
+        )
+        dup_close = pd.concat([df, df[["Close"]]], axis=1)
+        assert _extract_ohlcv_bars(dup_close, flatten_multiindex=True, cast_float=True) == []
+
+        dup_open = pd.concat([df, df[["Open"]]], axis=1)
+        with pytest.raises(TypeError, match="Duplicate OHLCV column"):
+            _extract_ohlcv_bars(dup_open, flatten_multiindex=True, cast_float=True)
 
 
 class TestFetchNews:

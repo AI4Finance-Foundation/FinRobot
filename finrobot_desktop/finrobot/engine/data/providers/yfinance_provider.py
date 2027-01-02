@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Any, cast
 
+import numpy as np
 import pandas as pd
 import yfinance as yf
 from yfinance.exceptions import YFException, YFRateLimitError
@@ -137,6 +138,99 @@ def _safe_float(value: object) -> float | None:
     if not math.isfinite(result):
         return None
     return result
+
+
+def _extract_ohlcv_bars(
+    hist: pd.DataFrame | None,
+    *,
+    flatten_multiindex: bool,
+    cast_float: bool,
+) -> list[dict[str, Any]]:
+    """Convert a yfinance OHLCV DataFrame into bar dicts without ``iterrows()``.
+
+    Uses NumPy vectorized finiteness filtering on ``Close`` and vectorized
+    ``datetime64[D]`` ISO date formatting (matching ``str(dt.date())`` in local
+    wall time across timezones) to eliminate per-row Series boxing.
+    """
+    if hist is None or hist.empty:
+        return []
+    if flatten_multiindex and isinstance(hist.columns, pd.MultiIndex):
+        hist = hist.copy(deep=False)
+        hist.columns = hist.columns.droplevel(1)
+
+    close_col = hist["Close"]
+    if isinstance(close_col, pd.DataFrame):
+        return []
+    open_col = hist["Open"]
+    high_col = hist["High"]
+    low_col = hist["Low"]
+    vol_col = hist["Volume"]
+    if any(isinstance(c, pd.DataFrame) for c in (open_col, high_col, low_col, vol_col)):
+        raise TypeError("Duplicate OHLCV column in yfinance history DataFrame")
+
+    closes = close_col.to_numpy()
+    valid_mask: np.ndarray[tuple[int], np.dtype[np.bool_]] | None = None
+    valid_indices: list[int] | None = None
+    all_valid = True
+
+    if np.issubdtype(closes.dtype, np.floating):
+        valid_mask = np.isfinite(closes)
+        if not valid_mask.any():
+            return []
+        all_valid = bool(valid_mask.all())
+    else:
+        valid_indices = [i for i, c in enumerate(closes) if _safe_float(c) is not None]
+        if not valid_indices:
+            return []
+        all_valid = len(valid_indices) == len(closes)
+
+    idx = hist.index
+    if not all_valid:
+        idx = idx[valid_mask] if valid_mask is not None else idx[valid_indices]  # type: ignore[index]
+
+    if isinstance(idx, pd.DatetimeIndex):
+        naive_idx = (
+            idx.tz_localize(None)
+            if idx.tz is not None and str(idx.tz) not in ("UTC", "Etc/UTC")
+            else idx
+        )
+        dates: list[str] = np.datetime_as_string(
+            naive_idx.to_numpy(dtype="datetime64[D]"), unit="D"
+        ).tolist()
+    else:
+        dates = [str(d.date()) for d in idx]
+
+    cols = (open_col, high_col, low_col, close_col, vol_col)
+    extracted: list[list[Any]] = []
+    for col in cols:
+        arr = col.to_numpy()
+        if not all_valid:
+            arr = arr[valid_mask] if valid_mask is not None else arr[valid_indices]
+        if cast_float:
+            if (
+                np.issubdtype(arr.dtype, np.floating)
+                or np.issubdtype(arr.dtype, np.integer)
+                or np.issubdtype(arr.dtype, np.bool_)
+            ):
+                vals: list[Any] = arr.astype(np.float64, copy=False).tolist()
+            else:
+                vals = [float(x) for x in arr.tolist()]
+        else:
+            vals = arr.tolist()
+        extracted.append(vals)
+
+    opens, highs, lows, closes_out, vols = extracted
+    return [
+        {
+            "date": d,
+            "open": o,
+            "high": h,
+            "low": lo,
+            "close": c,
+            "volume": v,
+        }
+        for d, o, h, lo, c, v in zip(dates, opens, highs, lows, closes_out, vols)
+    ]
 
 
 def _cell(row: pd.Series | None, col: Any) -> float | None:
@@ -506,25 +600,15 @@ class YFinanceProvider(DataProvider):
                 or info.get("exchangeShortName")
             )
             hist = await asyncio.to_thread(t.history, period="1y")
-            price_history = []
-            for date, row in hist.iterrows():
-                # yfinance can hand back an all-NaN OHLC row for a session
-                # (observed live 2026-06-11: AAPL 2026-06-10 NaN close with a
-                # real volume). A bar without a finite close is not a bar —
-                # serialized it becomes close:null and crashes every chart
-                # consumer (PriceTrendChart toFixed). Skip it; never fabricate.
-                if _safe_float(row["Close"]) is None:
-                    continue
-                price_history.append(
-                    {
-                        "date": str(date.date()),
-                        "open": row["Open"],
-                        "high": row["High"],
-                        "low": row["Low"],
-                        "close": row["Close"],
-                        "volume": row["Volume"],
-                    }
-                )
+            # yfinance can hand back an all-NaN OHLC row for a session
+            # (observed live 2026-06-11: AAPL 2026-06-10 NaN close with a
+            # real volume). _extract_ohlcv_bars drops non-finite closes via
+            # NumPy vectorized masking without per-row Series boxing.
+            price_history = _extract_ohlcv_bars(
+                hist,
+                flatten_multiindex=False,
+                cast_float=False,
+            )
         except YFRateLimitError as e:
             raise RateLimitedProviderError(f"Failed to fetch price for '{ticker}': {e}") from e
         except (
@@ -583,26 +667,13 @@ class YFinanceProvider(DataProvider):
             hist = await asyncio.to_thread(
                 lambda: _t.history(start=start, end=end, interval=interval, auto_adjust=True)
             )
-            # Some yfinance versions return MultiIndex columns even for a single
-            # ticker; flatten to the level-0 OHLCV names.
-            if hasattr(hist.columns, "levels") and len(hist.columns.levels) > 1:
-                hist.columns = hist.columns.droplevel(1)
-            for dt, row in hist.iterrows():
-                # Same NaN-session guard as _fetch_price: a bar without a finite
-                # close is not a bar, and these dicts feed PriceBar directly
-                # (whose close validator now refuses non-finite — 构造期不变量).
-                if _safe_float(row["Close"]) is None:
-                    continue
-                bars.append(
-                    {
-                        "date": str(dt.date()),
-                        "open": float(row["Open"]),
-                        "high": float(row["High"]),
-                        "low": float(row["Low"]),
-                        "close": float(row["Close"]),
-                        "volume": float(row["Volume"]),
-                    }
-                )
+            # Flatten single-ticker MultiIndex columns and skip non-finite
+            # closes (PriceBar enforces finite close as a construction invariant).
+            bars = _extract_ohlcv_bars(
+                hist,
+                flatten_multiindex=True,
+                cast_float=True,
+            )
         except ProviderError:
             raise
         except YFRateLimitError as e:

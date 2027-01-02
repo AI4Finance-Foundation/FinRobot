@@ -368,3 +368,82 @@ class TestDownsample:
         # First and last sample must be present so the chart keeps its edges.
         assert band.timeline[0][0] == prices[0].sample_date
         assert band.timeline[-1][0] == prices[-1].sample_date
+
+
+class TestHistoricalValuationGuards:
+    def test_unsorted_descending_prices_use_most_recent_sample_as_current(self) -> None:
+        """Provider feeds often return prices newest-first; current and timeline
+        must be ordered chronologically so current reflects the latest date."""
+        yearly = [_yearly(2023, ebitda=20), _yearly(2024, ebitda=25), _yearly(2025, ebitda=30)]
+        prices_desc = [
+            _price(date(2026, 1, 1), 120.0),  # newest: (120*10)/30 = 40.0
+            _price(date(2025, 6, 1), 110.0),  # middle: (110*10)/25 = 44.0
+            _price(date(2024, 6, 1), 100.0),  # oldest: (100*10)/20 = 50.0
+        ]
+        band = compute_historical_band(
+            metric="ev_ebitda",
+            yearly=yearly,
+            prices=prices_desc,
+            shares_outstanding=10,
+        )
+        assert band.current == 40.0
+        assert [d for d, _ in band.timeline] == [
+            date(2024, 6, 1),
+            date(2025, 6, 1),
+            date(2026, 1, 1),
+        ]
+
+    def test_infinite_current_override_is_ignored(self) -> None:
+        """Non-finite current_override (+inf / nan) must not replace current."""
+        yearly = [_yearly(2025, ebitda=30)]
+        prices = [_price(date(2026, 1, 1), 120.0)]  # 40.0
+        for bad in (float("inf"), float("nan")):
+            band = compute_historical_band(
+                metric="ev_ebitda",
+                yearly=yearly,
+                prices=prices,
+                shares_outstanding=10,
+                current_override=bad,
+            )
+            assert band.current == 40.0
+            assert math.isfinite(band.current)
+
+    def test_non_finite_shares_outstanding_returns_shares_warning(self) -> None:
+        """Non-finite shares_outstanding (+inf / nan) must fail the shares guard
+        instead of slipping through to emit a misleading EBITDA/FCF disclosure error."""
+        yearly = [_yearly(2025, ebitda=30)]
+        prices = [_price(date(2026, 1, 1), 120.0)]
+        for bad_shares in (float("inf"), float("nan")):
+            band = compute_historical_band(
+                metric="ev_ebitda",
+                yearly=yearly,
+                prices=prices,
+                shares_outstanding=bad_shares,
+            )
+            assert band.sample_count == 0
+            assert any("shares_outstanding" in w for w in band.warnings)
+
+    def test_p_fcf_warnings_reference_fcf_not_ebitda(self) -> None:
+        """Caliber-basis warnings for metric='p_fcf' must refer to FCF, not EBITDA."""
+        yearly = [_yearly(2025, fcf=20)]
+        prices = [_price(date(2026, 1, 1), 100.0)]
+        fallback_band = compute_historical_band(
+            metric="p_fcf",
+            yearly=yearly,
+            prices=prices,
+            shares_outstanding=10,
+        )
+        assert fallback_band.warnings
+        assert all("EBITDA" not in w for w in fallback_band.warnings)
+        assert any("FCF" in w for w in fallback_band.warnings)
+
+        override_band = compute_historical_band(
+            metric="p_fcf",
+            yearly=yearly,
+            prices=prices,
+            shares_outstanding=10,
+            current_override=42.0,
+        )
+        assert override_band.warnings
+        assert all("EBITDA" not in w for w in override_band.warnings)
+        assert any("TTM FCF" in w for w in override_band.warnings)

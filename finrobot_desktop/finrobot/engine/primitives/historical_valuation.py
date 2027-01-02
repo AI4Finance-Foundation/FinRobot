@@ -109,7 +109,7 @@ def compute_historical_band(
     """
     warnings: list[str] = []
 
-    if shares_outstanding <= 0:
+    if not math.isfinite(shares_outstanding) or shares_outstanding <= 0:
         return _empty(
             metric, ["shares_outstanding unavailable — historical bands cannot be computed"]
         )
@@ -119,10 +119,11 @@ def compute_historical_band(
         return _empty(metric, ["financials history is empty — historical bands cannot be computed"])
 
     fiscal_dates, fiscals = _sort_yearly(yearly)
+    ordered_prices = sorted(prices, key=lambda p: p.sample_date)
 
     samples: list[tuple[date, float]] = []
     skipped_no_financial = 0
-    for point in prices:
+    for point in ordered_prices:
         fy = _financial_for_date(point.sample_date, fiscal_dates, fiscals)
         if fy is None:
             skipped_no_financial += 1
@@ -148,7 +149,8 @@ def compute_historical_band(
 
     values = [v for _, v in samples]
     timeline = _downsample(samples, _MAX_TIMELINE_POINTS)
-    if current_override is not None and current_override > 0:
+    denom_label = "EBITDA" if metric == "ev_ebitda" else "FCF"
+    if current_override is not None and math.isfinite(current_override) and current_override > 0:
         # B2: use the caller's canonical TTM multiple as the headline current
         # point (matches the comps chapter). Historical *quantiles* stay on the
         # trailing-annual basis (``values`` untouched) — disclose the mixed基差
@@ -159,19 +161,20 @@ def compute_historical_band(
         if timeline:
             timeline = [*timeline[:-1], (timeline[-1][0], current_override)]
         warnings.append(
-            "current point uses TTM EBITDA (consistent with the comps caliber); historical quantiles use each annual-report year's EBITDA, "
+            f"current point uses TTM {denom_label} (consistent with the comps caliber); "
+            f"historical quantiles use each annual-report year's {denom_label}, "
             "so the two carry a caliber basis difference (no quarterly data, so a rolling TTM cannot be reconstructed point by point)."
         )
     else:
         current = samples[-1][1]  # last sample is the most recent price multiple
         # W1-C2: no canonical TTM multiple was supplied, so the current point is
-        # the most recent price × the trailing-ANNUAL EBITDA — a different口径
+        # the most recent price × the trailing-ANNUAL denominator — a different口径
         # than the report's comps/technical chapters (which use TTM). Disclose it
         # so a consumer (the standalone /historical-bands route) can't silently
         # classify a ticker 贵/合理/便宜 on an annual basis while the report calls
         # the same ticker the opposite on TTM (the signal flip).
         warnings.append(
-            "current point is based on the [annual-report year] EBITDA matching the most recent price (no canonical TTM multiple passed in) — "
+            f"current point is based on the [annual-report year] {denom_label} matching the most recent price (no canonical TTM multiple passed in) — "
             "this carries a basis difference vs the TTM caliber of the report's comps / technical chapters; the expensive/fair/cheap classification is on an annual-report basis, "
             "so do not compare it directly with the TTM caliber."
         )

@@ -2302,3 +2302,181 @@ class TestSentimentRateLimitEntersFailureMachinery:
         assert get_mock.call_count == 3, "breaker should have gated the 2nd fetch"
         assert layer._health.is_available("adanos") is False
         assert second.provider == "none"
+
+
+class TestSingleFlightCancellationIsolation:
+    """Cancelling one caller waiting on a shared single-flight fetch must not
+    cancel the underlying in-flight Task for other concurrent callers."""
+
+    async def test_raw_leader_cancel_does_not_cancel_follower(self, cache, monkeypatch):
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class GatedProvider(DataProvider):
+            def __init__(self) -> None:
+                self.calls = 0
+
+            @property
+            def name(self) -> str:
+                return "gated"
+
+            def capabilities(self) -> list[str]:
+                return ["news"]
+
+            async def fetch(self, ticker, data_type, **kwargs) -> DataResult:
+                self.calls += 1
+                started.set()
+                await release.wait()
+                return DataResult(
+                    data={"news_items": [{"title": "ok"}]},
+                    provider="gated",
+                    ticker=ticker,
+                    data_type="news",
+                    timestamp=datetime.now(tz=timezone.utc),
+                )
+
+        provider = GatedProvider()
+        layer = DataLayer([provider], cache)
+        monkeypatch.setattr(cache, "get", AsyncMock(return_value=None))
+
+        leader = asyncio.create_task(layer.fetch("news", "AAPL"))
+        await started.wait()
+        follower = asyncio.create_task(layer.fetch("news", "AAPL"))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)  # follower has finished cache.get and joined existing
+
+        leader.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await leader
+
+        release.set()
+        result = await follower
+        assert result.provider == "gated"
+        assert provider.calls == 1
+        assert layer._inflight_raw == {}
+
+    async def test_raw_follower_cancel_does_not_cancel_leader(self, cache, monkeypatch):
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class GatedProvider(DataProvider):
+            def __init__(self) -> None:
+                self.calls = 0
+
+            @property
+            def name(self) -> str:
+                return "gated"
+
+            def capabilities(self) -> list[str]:
+                return ["news"]
+
+            async def fetch(self, ticker, data_type, **kwargs) -> DataResult:
+                self.calls += 1
+                started.set()
+                await release.wait()
+                return DataResult(
+                    data={"news_items": []},
+                    provider="gated",
+                    ticker=ticker,
+                    data_type="news",
+                    timestamp=datetime.now(tz=timezone.utc),
+                )
+
+        provider = GatedProvider()
+        layer = DataLayer([provider], cache)
+        monkeypatch.setattr(cache, "get", AsyncMock(return_value=None))
+
+        leader = asyncio.create_task(layer.fetch("news", "AAPL"))
+        await started.wait()
+        follower = asyncio.create_task(layer.fetch("news", "AAPL"))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+        follower.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await follower
+
+        release.set()
+        result = await leader
+        assert result.provider == "gated"
+        assert provider.calls == 1
+        assert layer._inflight_raw == {}
+
+    async def test_canonical_leader_cancel_does_not_cancel_follower(self, cache, monkeypatch):
+        started = asyncio.Event()
+        release = asyncio.Event()
+        sentinel = object()
+        calls = 0
+
+        layer = DataLayer([MockProvider("mock", ["price"])], cache)
+        monkeypatch.setattr(cache, "get_canonical", AsyncMock(return_value=None))
+
+        async def gated_uncached(data_type, ticker):
+            nonlocal calls
+            calls += 1
+            started.set()
+            await release.wait()
+            return sentinel
+
+        layer._fetch_canonical_uncached = gated_uncached  # type: ignore[method-assign]
+
+        leader = asyncio.create_task(layer.fetch_canonical(DataType.PRICE, "AAPL"))
+        await started.wait()
+        follower = asyncio.create_task(layer.fetch_canonical(DataType.PRICE, "AAPL"))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+        leader.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await leader
+
+        release.set()
+        result = await follower
+        assert result is sentinel
+        assert calls == 1
+        assert layer._inflight_canonical == {}
+
+    async def test_all_callers_cancel_evicts_registry_on_completion(self, cache, monkeypatch):
+        started = asyncio.Event()
+        release = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        loop_errors: list[dict] = []
+        prev_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(ctx))
+
+        try:
+            layer = DataLayer([MockProvider("mock", ["price"])], cache)
+            monkeypatch.setattr(cache, "get_canonical", AsyncMock(return_value=None))
+
+            async def failing_uncached(data_type, ticker):
+                started.set()
+                await release.wait()
+                raise ProviderError("upstream failed after callers left")
+
+            layer._fetch_canonical_uncached = failing_uncached  # type: ignore[method-assign]
+
+            leader = asyncio.create_task(layer.fetch_canonical(DataType.PRICE, "AAPL"))
+            await started.wait()
+            follower = asyncio.create_task(layer.fetch_canonical(DataType.PRICE, "AAPL"))
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+
+            leader.cancel()
+            follower.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await leader
+            with pytest.raises(asyncio.CancelledError):
+                await follower
+
+            # Shielded task is still running; releasing it must evict the registry
+            # entry without leaking an unretrieved exception.
+            release.set()
+            inflight = list(layer._inflight_canonical.values())
+            assert len(inflight) == 1
+            await asyncio.gather(*inflight, return_exceptions=True)
+            assert layer._inflight_canonical == {}
+            await asyncio.sleep(0)
+            assert loop_errors == []
+        finally:
+            loop.set_exception_handler(prev_handler)
+            await layer.close()

@@ -590,3 +590,177 @@ def test_bounded_peak_memory_large_transcript(tmp_path: Path) -> None:
     assert summary.ticker == "NVDA"
     # Peak Python heap allocation must remain well below file size (bounded chunking)
     assert peak_bytes < 2 * 1024 * 1024
+
+
+def test_trailing_escaped_quote_rejected_and_valid_escaped_backslash_accepted(
+    tmp_path: Path,
+) -> None:
+    """Malformed trailing `\\"` must not match the fast path, while valid `\\\\"` still works."""
+    p = tmp_path / "escaped_quote.jsonl"
+    valid_start = (
+        b'{"timestamp": "2026-06-06T00:00:00+00:00", "session_id": "escaped_quote", '
+        b'"event": "session_start", "data": {"user_id": "local", "model": "m1"}}\n'
+    )
+    valid_user1 = (
+        b'{"timestamp": "2026-06-06T00:00:01+00:00", "session_id": "escaped_quote", '
+        b'"event": "user_msg", "data": {"text": "Valid first question"}}\n'
+    )
+    # Malformed trailing \" on both assistant_text and user_msg
+    bad_asst_trailing_quote = (
+        b'{"timestamp": "2026-06-06T99:00:00+00:00", "session_id": "escaped_quote", '
+        b'"event": "assistant_text", "data": {"text": "abc\\"}}\n'
+    )
+    bad_user_trailing_quote = (
+        b'{"timestamp": "2026-06-06T99:00:01+00:00", "session_id": "escaped_quote", '
+        b'"event": "user_msg", "data": {"text": "abc\\"}}\n'
+    )
+    # Valid trailing escaped backslash before closing quote
+    valid_trailing_backslash = (
+        b'{"timestamp": "2026-06-06T00:00:02+00:00", "session_id": "escaped_quote", '
+        b'"event": "assistant_text", "data": {"text": "path\\\\"}}\n'
+    )
+    p.write_bytes(
+        valid_start
+        + valid_user1
+        + bad_asst_trailing_quote
+        + bad_user_trailing_quote
+        + valid_trailing_backslash
+    )
+
+    got = _summarize_session_file(p)
+    ref = _reference_summarize(p)
+    assert got == ref
+    assert got is not None
+    assert got.turn_count == 1
+    assert got.last_active_at == "2026-06-06T00:00:02+00:00"
+
+    # Also verify list_sessions handles the file cleanly when title is still empty
+    p_empty_title = tmp_path / "escaped_quote_empty_title.jsonl"
+    p_empty_title.write_bytes(
+        valid_start
+        + bad_user_trailing_quote
+        + (
+            b'{"timestamp": "2026-06-06T00:00:03+00:00", "session_id": "escaped_quote_empty_title", '
+            b'"event": "user_msg", "data": {"text": "Real prompt"}}\n'
+        )
+    )
+    listed = list_sessions(base_dir=tmp_path)
+    by_id = {s.session_id: s for s in listed}
+    assert "escaped_quote_empty_title" in by_id
+    assert by_id["escaped_quote_empty_title"] == _reference_summarize(p_empty_title)
+    assert by_id["escaped_quote_empty_title"].turn_count == 1
+    assert by_id["escaped_quote_empty_title"].title == "Real prompt"
+
+
+def test_unescaped_newline_inside_string_not_matched_across_lines(tmp_path: Path) -> None:
+    """Unescaped literal `\\n` inside a JSON string must not bridge lines in `_FAST_JSONL_LINE_B`."""
+    p = tmp_path / "split_newline.jsonl"
+    valid_start = (
+        b'{"timestamp": "2026-06-07T00:00:00+00:00", "session_id": "split_newline", '
+        b'"event": "session_start", "data": {"user_id": "local", "model": "m1"}}\n'
+    )
+    bad_split_asst = (
+        b'{"timestamp": "2026-06-07T99:00:00+00:00", "session_id": "split_newline", '
+        b'"event": "assistant_text", "data": {"text": "unterminated\nstill_inside"}}\n'
+    )
+    bad_split_user = (
+        b'{"timestamp": "2026-06-07T99:00:01+00:00", "session_id": "split_newline", '
+        b'"event": "user_msg", "data": {"text": "unterminated\nstill_inside"}}\n'
+    )
+    valid_user = (
+        b'{"timestamp": "2026-06-07T00:00:05+00:00", "session_id": "split_newline", '
+        b'"event": "user_msg", "data": {"text": "Valid turn"}}\n'
+    )
+    p.write_bytes(valid_start + bad_split_asst + bad_split_user + valid_user)
+
+    got = _summarize_session_file(p)
+    ref = _reference_summarize(p)
+    assert got == ref
+    assert got is not None
+    assert got.turn_count == 1
+    assert got.last_active_at == "2026-06-07T00:00:05+00:00"
+    assert got.title == "Valid turn"
+
+
+def test_double_braced_invalid_json_skipped_and_fast_decode_handles_decode_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Invalid double-braced `{{}}` JSON must be rejected; `_scan_body_fast` never crashes on bad JSON."""
+    import finrobot.audit.persistence as pers
+    from finrobot.audit.persistence import (
+        _FAST_JSONL_LINE_B,
+        _SummaryState,
+        _scan_body_fast,
+    )
+
+    bad_double_brace = (
+        b'{"timestamp": "2026-06-08T99:00:00+00:00", "session_id": "dbl_brace", '
+        b'"event": "user_msg", "data": {"a": {"b": {{}}}}}'
+    )
+    assert _FAST_JSONL_LINE_B.search(b"\n" + bad_double_brace + b"\n") is None
+
+    p = tmp_path / "dbl_brace.jsonl"
+    valid_start = (
+        b'{"timestamp": "2026-06-08T00:00:00+00:00", "session_id": "dbl_brace", '
+        b'"event": "session_start", "data": {"user_id": "local", "model": "m1"}}\n'
+    )
+    valid_asst = (
+        b'{"timestamp": "2026-06-08T00:00:05+00:00", "session_id": "dbl_brace", '
+        b'"event": "assistant_text", "data": {"text": "Clean"}}\n'
+    )
+    p.write_bytes(valid_start + bad_double_brace + b"\n" + valid_asst)
+
+    got = _summarize_session_file(p)
+    ref = _reference_summarize(p)
+    assert got == ref
+    assert got is not None
+    assert got.turn_count == 0
+    assert got.last_active_at == "2026-06-08T00:00:05+00:00"
+
+    # Defense-in-depth: if loads() fails inside _scan_body_fast on a user_msg line,
+    # it must log and skip the corrupt line instead of propagating JSONDecodeError.
+    def _boom(_: bytes) -> Any:
+        raise json.JSONDecodeError("corrupt", "", 0)
+
+    monkeypatch.setattr(pers.json, "loads", _boom)
+    chunk = (
+        b'\n{"timestamp": "2026-06-08T99:00:00+00:00", "session_id": "dbl_brace", '
+        b'"event": "user_msg", "data": {"text": "bad"}}\n'
+    )
+    state = _SummaryState(
+        created_at="2026-06-08T00:00:00+00:00",
+        last_active_at="2026-06-08T00:00:00+00:00",
+    )
+    with caplog.at_level("WARNING", logger="finrobot.audit.persistence"):
+        assert _scan_body_fast(chunk, p, state, None) is True
+    assert state.turn_count == 0
+    assert state.last_active_at == "2026-06-08T00:00:00+00:00"
+    assert any("Skipping malformed JSONL line" in rec.message for rec in caplog.records)
+
+
+def test_dotfile_jsonl_stem_matches_pathlib(tmp_path: Path) -> None:
+    """A transcript literally named `.jsonl` must preserve `.jsonl` as its session_id."""
+    p = tmp_path / ".jsonl"
+    _write_jsonl(
+        p,
+        [
+            {
+                "timestamp": "2026-06-09T00:00:00+00:00",
+                "session_id": ".jsonl",
+                "event": "session_start",
+                "data": {"user_id": "local", "model": "m1"},
+            },
+            {
+                "timestamp": "2026-06-09T00:00:01+00:00",
+                "session_id": ".jsonl",
+                "event": "user_msg",
+                "data": {"text": "Dotfile session"},
+            },
+        ],
+    )
+    listed = list_sessions(base_dir=tmp_path)
+    assert len(listed) == 1
+    assert listed[0].session_id == Path(".jsonl").stem == ".jsonl"
+    assert listed[0] == _reference_summarize(p)

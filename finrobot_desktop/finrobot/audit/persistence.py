@@ -31,7 +31,7 @@ SESSION_RETENTION_MAX = 500
 # chunk bytearray in-place lets ``ba.find(0)`` detect unescaped control
 # characters in C without allocating a copy.
 _CTRL_MAP = bytes(0 if (b < 32 and b != 10) else 1 for b in range(256))
-_SIMPLE_JSON_ESCAPES = frozenset(b'"\\/bfnrt')
+_SIMPLE_JSON_ESCAPES = frozenset(b"\\/bfnrt")
 _HEX_BYTES = frozenset(b"0123456789abcdefABCDEF")
 
 # Possessive RFC-8259 JSONL line matcher (bytes) matching TranscriptWriter's
@@ -42,14 +42,14 @@ _HEX_BYTES = frozenset(b"0123456789abcdefABCDEF")
 # escapes. Lines with ``\"`` or non-canonical key ordering fall through to
 # ``json.loads`` so every line preserves strict RFC-8259 semantics.
 _Q = b'"'
-_S = _Q + rb"[^" + _Q + rb"]++" + _Q
+_S = _Q + rb"[^" + _Q + rb"\n]++" + _Q
 _NUM = rb"-?(?:0|[1-9][0-9]*+)(?:\.[0-9]++)?(?:[eE][+-]?[0-9]++)?+"
 _P = rb"(?:" + _S + rb"|" + _NUM + rb"|true|false|null)"
 _FO = rb"\{(?:" + _S + rb": " + _P + rb"(?:, " + _S + rb": " + _P + rb")*+)?\}"
 _AO = rb"(?:" + _FO + rb"(?:, " + _FO + rb")*+)?"
 _OO_VAL = rb"(?:" + _FO + rb"|" + _P + rb")"
 _OO = rb"\{(?:" + _S + rb": " + _OO_VAL + rb"(?:, " + _S + rb": " + _OO_VAL + rb")*+)?\}"
-_VAL_IN = rb"(?:" + _P + rb"|\{" + _OO + rb"\}|\[" + _AO + rb"\])"
+_VAL_IN = rb"(?:" + _P + rb"|" + _OO + rb"|\[" + _AO + rb"\])"
 _ITEM = _S + rb": " + _VAL_IN
 _INNER = rb"(?:" + _ITEM + rb"(?:, " + _ITEM + rb")*+)?"
 _VAL_TOP = rb"(?:\{" + _INNER + rb"\}|" + _P + rb"|\[" + _AO + rb"\])"
@@ -149,7 +149,7 @@ def list_sessions(
                 if not name.endswith(".jsonl"):
                     continue
                 try:
-                    candidates.append((entry.stat().st_mtime, name[:-6], Path(entry.path)))
+                    candidates.append((entry.stat().st_mtime, name[:-6] or name, Path(entry.path)))
                 except OSError as exc:
                     logger.warning("Skipping unstatable session file %s: %s", entry.path, exc)
     except (FileNotFoundError, NotADirectoryError):
@@ -336,6 +336,16 @@ def _scan_fallback_chunk(
     return True
 
 
+def _decode_fast_line(body: bytes, start: int, end: int, path: Path) -> object | None:
+    """Decode a fast-matched JSONL line, logging and skipping on decode error."""
+    try:
+        evt: object = json.loads(body[start:end])
+        return evt
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        logger.warning("Skipping malformed JSONL line in %s", path)
+        return None
+
+
 def _scan_body_fast(
     body: bytes,
     path: Path,
@@ -367,7 +377,6 @@ def _scan_body_fast(
 
     pos = 0
     n_body = len(body)
-    loads = json.loads
     fast_find = _FAST_JSONL_LINE_B.finditer
     for m in fast_find(body):
         m_start = m.start()
@@ -376,7 +385,6 @@ def _scan_body_fast(
                 return False
         ts_str = body[m_start + 16 : m.end(1)].decode("utf-8")
         ev_b = body[m.start(2) : m.end(2)]
-        state.last_active_at = ts_str
         if (
             ev_b == b"assistant_text"
             or ev_b == b"tool_result"
@@ -384,21 +392,28 @@ def _scan_body_fast(
             or ev_b == b"session_end"
             or ev_b == b"error"
         ):
-            pass
+            state.last_active_at = ts_str
         elif ev_b == b"user_msg":
             if not state.title:
-                evt2 = loads(body[m_start + 1 : m.end()])
-                _apply_event_dict(evt2, state, None)
+                evt2 = _decode_fast_line(body, m_start + 1, m.end(), path)
+                if evt2 is not None:
+                    _apply_event_dict(evt2, state, None)
             else:
+                state.last_active_at = ts_str
                 state.turn_count += 1
         elif ev_b == b"context":
             if state.ticker is None:
-                evt2 = loads(body[m_start + 1 : m.end()])
-                _apply_event_dict(evt2, state, None)
+                evt2 = _decode_fast_line(body, m_start + 1, m.end(), path)
+                if evt2 is not None:
+                    _apply_event_dict(evt2, state, None)
+            else:
+                state.last_active_at = ts_str
         elif ev_b == b"session_start":
-            evt2 = loads(body[m_start + 1 : m.end()])
-            if not _apply_event_dict(evt2, state, filter_user_id):
+            evt2 = _decode_fast_line(body, m_start + 1, m.end(), path)
+            if evt2 is not None and not _apply_event_dict(evt2, state, filter_user_id):
                 return False
+        else:
+            state.last_active_at = ts_str
         pos = m.end()
 
     if pos < n_body - 1:

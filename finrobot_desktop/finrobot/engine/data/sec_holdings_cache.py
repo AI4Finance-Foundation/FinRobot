@@ -63,11 +63,11 @@ CREATE TABLE IF NOT EXISTS holdings (
     PRIMARY KEY (cusip, holder_cik, period_end, title_of_class)
 );
 CREATE INDEX IF NOT EXISTS idx_holdings_ticker
-    ON holdings(ticker, period_end DESC);
+    ON holdings(ticker, period_end DESC, value_usd DESC);
 CREATE INDEX IF NOT EXISTS idx_holdings_cusip
     ON holdings(cusip, period_end DESC);
 CREATE INDEX IF NOT EXISTS idx_holdings_issuer_key
-    ON holdings(issuer_key, period_end DESC);
+    ON holdings(issuer_key, period_end DESC, value_usd DESC);
 CREATE INDEX IF NOT EXISTS idx_holdings_period
     ON holdings(period_end);
 CREATE TABLE IF NOT EXISTS holdings_refresh_meta (
@@ -80,6 +80,28 @@ CREATE TABLE IF NOT EXISTS holdings_refresh_meta (
 # Connection singleton — same pattern as QuoteCache. Async-safe init.
 _GLOBAL_CONN: aiosqlite.Connection | None = None
 _CONN_LOCK = asyncio.Lock()
+
+_UPSERT_BATCH_SIZE = 2500
+_PRIOR_CIK_CHUNK_SIZE = 500
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+_UPSERT_SQL = """
+INSERT INTO holdings (
+    ticker, cusip, name_of_issuer, issuer_key, title_of_class,
+    holder_name, holder_cik, shares, value_usd,
+    period_end, filing_date, accession_no
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(cusip, holder_cik, period_end, title_of_class)
+DO UPDATE SET
+    ticker = excluded.ticker,
+    name_of_issuer = excluded.name_of_issuer,
+    issuer_key = excluded.issuer_key,
+    holder_name = excluded.holder_name,
+    shares = excluded.shares,
+    value_usd = excluded.value_usd,
+    filing_date = excluded.filing_date,
+    accession_no = excluded.accession_no
+"""
 
 
 _LEGAL_SUFFIXES = {
@@ -108,7 +130,7 @@ def _issuer_key(value: str | None) -> str:
     """Return a stable issuer-name key for 13F rows and Company names."""
     if not value:
         return ""
-    tokens = re.findall(r"[a-z0-9]+", value.lower())
+    tokens = _TOKEN_RE.findall(value.lower())
     filtered = [t for t in tokens if t not in _LEGAL_SUFFIXES]
     return " ".join(filtered or tokens)
 
@@ -121,6 +143,10 @@ async def _open_connection() -> aiosqlite.Connection:
     c = await aiosqlite.connect(str(db))
     try:
         await _paths.configure_connection(c)
+        # 32 MB page cache avoids B-tree leaf thrashing across the 5 holdings
+        # indexes during bulk 13F upserts; temp_store=MEMORY avoids temp-file I/O.
+        await c.execute("PRAGMA cache_size=-32000")
+        await c.execute("PRAGMA temp_store=MEMORY")
         # executescript not supported across all aiosqlite paths;
         # split into individual statements.
         for stmt in [s.strip() for s in _SCHEMA.split(";") if s.strip()]:
@@ -239,28 +265,33 @@ async def lookup_holders_for_ticker(
     ``ephemeral_connection()``; None uses the main-loop singleton.
     """
     tkr = ticker.strip().upper()
-    if not tkr:
+    if not tkr or limit <= 0:
         return []
 
     c = conn if conn is not None else await _conn()
 
     issuer_key = _issuer_key(issuer_name)
 
-    def _where_clause() -> tuple[str, tuple[Any, ...]]:
-        if issuer_key:
-            return "(ticker = ? OR (ticker IS NULL AND issuer_key = ?))", (tkr, issuer_key)
-        return "ticker = ?", (tkr,)
-
-    where_sql, where_params = _where_clause()
-
     if period_end is None:
-        async with c.execute(
-            f"""
-            SELECT period_end FROM holdings WHERE {where_sql}
-            ORDER BY period_end DESC LIMIT 1
-            """,
-            where_params,
-        ) as cur:
+        if issuer_key:
+            # Disjoint UNION ALL (ticker = ? vs ticker IS NULL) lets SQLite use
+            # MERGE (UNION ALL) over idx_holdings_ticker and idx_holdings_issuer_key
+            # in period_end DESC order without scanning the full quarter or sorting.
+            latest_sql = """
+                SELECT period_end FROM (
+                    SELECT period_end FROM holdings WHERE ticker = ?
+                    UNION ALL
+                    SELECT period_end FROM holdings WHERE ticker IS NULL AND issuer_key = ?
+                ) ORDER BY period_end DESC LIMIT 1
+            """
+            latest_params: tuple[Any, ...] = (tkr, issuer_key)
+        else:
+            latest_sql = """
+                SELECT period_end FROM holdings WHERE ticker = ?
+                ORDER BY period_end DESC LIMIT 1
+            """
+            latest_params = (tkr,)
+        async with c.execute(latest_sql, latest_params) as cur:
             row = await cur.fetchone()
         if row is None:
             return []
@@ -268,28 +299,50 @@ async def lookup_holders_for_ticker(
     else:
         period_end_str = period_end.isoformat()
 
-    async with c.execute(
-        f"""
-        SELECT holder_name, holder_cik, shares, value_usd, period_end,
-               filing_date, accession_no, name_of_issuer, cusip, title_of_class
-        FROM holdings
-        WHERE {where_sql} AND period_end = ?
-        ORDER BY value_usd DESC
-        LIMIT ?
-        """,
-        (*where_params, period_end_str, limit),
-    ) as cur:
+    if issuer_key:
+        top_sql = """
+            SELECT holder_name, holder_cik, shares, value_usd, period_end,
+                   filing_date, accession_no, name_of_issuer, cusip, title_of_class
+            FROM (
+                SELECT holder_name, holder_cik, shares, value_usd, period_end,
+                       filing_date, accession_no, name_of_issuer, cusip, title_of_class
+                FROM holdings
+                WHERE ticker = ? AND period_end = ?
+                UNION ALL
+                SELECT holder_name, holder_cik, shares, value_usd, period_end,
+                       filing_date, accession_no, name_of_issuer, cusip, title_of_class
+                FROM holdings
+                WHERE ticker IS NULL AND issuer_key = ? AND period_end = ?
+            )
+            ORDER BY value_usd DESC
+            LIMIT ?
+        """
+        top_params: tuple[Any, ...] = (tkr, period_end_str, issuer_key, period_end_str, limit)
+    else:
+        top_sql = """
+            SELECT holder_name, holder_cik, shares, value_usd, period_end,
+                   filing_date, accession_no, name_of_issuer, cusip, title_of_class
+            FROM holdings
+            WHERE ticker = ? AND period_end = ?
+            ORDER BY value_usd DESC
+            LIMIT ?
+        """
+        top_params = (tkr, period_end_str, limit)
+
+    async with c.execute(top_sql, top_params) as cur:
         rows = await cur.fetchall()
+    if not rows:
+        return []
 
     # QoQ share-count change vs the immediately-prior cached quarter, keyed on
     # (holder_cik, title_of_class). Populated ONLY when a prior quarter exists in
     # cache — a fresh cache holds one quarter, so this stays None (the UI renders
     # "—") rather than a fabricated 0. A holder absent from the prior quarter (a
-    # NEW position) also stays None, never +∞. This is the one place the QoQ Δ
-    # column was ever meant to be filled: the field was declared "computed by
-    # FinRobot vs prior quarter" but never actually computed, so the column was a
-    # permanent dead "—". Now it lights up automatically once ≥2 quarters cache.
-    prior_shares = await _prior_quarter_shares(c, where_sql, where_params, period_end_str)
+    # NEW position) also stays None, never +∞. Push the Top-K holder_cik filter
+    # into SQL so we only transfer <= limit rows across aiosqlite instead of
+    # pulling every prior-quarter holder into Python.
+    holder_ciks = list({str(row[1]) for row in rows})
+    prior_shares = await _prior_quarter_shares(c, tkr, issuer_key, period_end_str, holder_ciks)
 
     return [
         {
@@ -321,33 +374,76 @@ def _shares_change_pct(current: int, prior: int | None) -> float | None:
 
 async def _prior_quarter_shares(
     c: aiosqlite.Connection,
-    where_sql: str,
-    where_params: tuple[Any, ...],
+    ticker: str,
+    issuer_key: str,
     current_period_end: str,
+    holder_ciks: list[str],
 ) -> dict[tuple[str, str], int]:
     """Map (holder_cik, title_of_class) → shares for the newest cached quarter
-    strictly before ``current_period_end`` for this ticker/issuer. Empty when no
-    earlier quarter is cached (so QoQ change stays None, not a fabricated 0)."""
-    async with c.execute(
-        f"""
-        SELECT MAX(period_end) FROM holdings
-        WHERE {where_sql} AND period_end < ?
-        """,
-        (*where_params, current_period_end),
-    ) as cur:
+    strictly before ``current_period_end`` for this ticker/issuer, restricted to
+    ``holder_ciks``. Empty when no earlier quarter is cached (so QoQ change stays
+    None, not a fabricated 0)."""
+    if not holder_ciks:
+        return {}
+    if issuer_key:
+        prior_period_sql = """
+            SELECT period_end FROM (
+                SELECT period_end FROM holdings WHERE ticker = ? AND period_end < ?
+                UNION ALL
+                SELECT period_end FROM holdings WHERE ticker IS NULL AND issuer_key = ? AND period_end < ?
+            ) ORDER BY period_end DESC LIMIT 1
+        """
+        prior_period_params: tuple[Any, ...] = (
+            ticker,
+            current_period_end,
+            issuer_key,
+            current_period_end,
+        )
+    else:
+        prior_period_sql = """
+            SELECT period_end FROM holdings WHERE ticker = ? AND period_end < ?
+            ORDER BY period_end DESC LIMIT 1
+        """
+        prior_period_params = (ticker, current_period_end)
+
+    async with c.execute(prior_period_sql, prior_period_params) as cur:
         row = await cur.fetchone()
     if row is None or row[0] is None:
         return {}
     prior_period = str(row[0])
-    async with c.execute(
-        f"""
-        SELECT holder_cik, title_of_class, shares FROM holdings
-        WHERE {where_sql} AND period_end = ?
-        """,
-        (*where_params, prior_period),
-    ) as cur:
-        prior_rows = await cur.fetchall()
-    return {(str(r[0]), str(r[1])): int(r[2]) for r in prior_rows}
+
+    result: dict[tuple[str, str], int] = {}
+    for start in range(0, len(holder_ciks), _PRIOR_CIK_CHUNK_SIZE):
+        chunk = holder_ciks[start : start + _PRIOR_CIK_CHUNK_SIZE]
+        placeholders = ",".join("?" * len(chunk))
+        if issuer_key:
+            prior_sql = f"""
+                SELECT holder_cik, title_of_class, shares FROM (
+                    SELECT holder_cik, title_of_class, shares FROM holdings
+                    WHERE ticker = ? AND period_end = ? AND holder_cik IN ({placeholders})
+                    UNION ALL
+                    SELECT holder_cik, title_of_class, shares FROM holdings
+                    WHERE ticker IS NULL AND issuer_key = ? AND period_end = ? AND holder_cik IN ({placeholders})
+                )
+            """
+            prior_params: tuple[Any, ...] = (
+                ticker,
+                prior_period,
+                *chunk,
+                issuer_key,
+                prior_period,
+                *chunk,
+            )
+        else:
+            prior_sql = f"""
+                SELECT holder_cik, title_of_class, shares FROM holdings
+                WHERE ticker = ? AND period_end = ? AND holder_cik IN ({placeholders})
+            """
+            prior_params = (ticker, prior_period, *chunk)
+        async with c.execute(prior_sql, prior_params) as cur:
+            for r in await cur.fetchall():
+                result[(str(r[0]), str(r[1]))] = int(r[2])
+    return result
 
 
 async def bulk_upsert_holdings(rows: Iterable[dict[str, Any]]) -> int:
@@ -361,6 +457,31 @@ async def bulk_upsert_holdings(rows: Iterable[dict[str, Any]]) -> int:
     """
     c = await _conn()
     count = 0
+    issuer_key_cache: dict[str, str] = {}
+    param_batch: list[tuple[Any, ...]] = []
+    raw_batch: list[dict[str, Any]] = []
+
+    async def _flush_batch() -> int:
+        try:
+            await c.executemany(_UPSERT_SQL, param_batch)
+            return len(param_batch)
+        except sqlite3.Error:
+            # Replay the failed chunk row-by-row so bad rows are logged and
+            # skipped while valid rows still succeed (idempotent UPSERT).
+            saved = 0
+            for params, r in zip(param_batch, raw_batch):
+                try:
+                    await c.execute(_UPSERT_SQL, params)
+                    saved += 1
+                except sqlite3.Error:
+                    logger.exception(
+                        "Failed to upsert holding cusip=%s holder_cik=%s period_end=%s",
+                        r.get("cusip"),
+                        r.get("holder_cik"),
+                        params[9],
+                    )
+            return saved
+
     for r in rows:
         period_end = r["period_end"]
         if isinstance(period_end, date):
@@ -368,52 +489,38 @@ async def bulk_upsert_holdings(rows: Iterable[dict[str, Any]]) -> int:
         filing_date = r["filing_date"]
         if isinstance(filing_date, date):
             filing_date = filing_date.isoformat()
-        try:
-            name_of_issuer = str(r["name_of_issuer"])
-            await c.execute(
-                """
-                INSERT INTO holdings (
-                    ticker, cusip, name_of_issuer, issuer_key, title_of_class,
-                    holder_name, holder_cik, shares, value_usd,
-                    period_end, filing_date, accession_no
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(cusip, holder_cik, period_end, title_of_class)
-                DO UPDATE SET
-                    ticker = excluded.ticker,
-                    name_of_issuer = excluded.name_of_issuer,
-                    issuer_key = excluded.issuer_key,
-                    holder_name = excluded.holder_name,
-                    shares = excluded.shares,
-                    value_usd = excluded.value_usd,
-                    filing_date = excluded.filing_date,
-                    accession_no = excluded.accession_no
-                """,
-                (
-                    r.get("ticker"),
-                    r["cusip"],
-                    name_of_issuer,
-                    _issuer_key(name_of_issuer),
-                    r.get("title_of_class", "COM"),
-                    r["holder_name"],
-                    # holder_cik is part of the PRIMARY KEY; coalesce a missing
-                    # CIK to '' so SQLite can dedup it (NULLs are distinct in a
-                    # PK, which would let CIK-less filers accumulate dup rows).
-                    r.get("holder_cik") or "",
-                    int(r["shares"]),
-                    float(r["value_usd"]),
-                    period_end,
-                    filing_date,
-                    r["accession_no"],
-                ),
-            )
-            count += 1
-        except sqlite3.Error:
-            logger.exception(
-                "Failed to upsert holding cusip=%s holder_cik=%s period_end=%s",
-                r.get("cusip"),
-                r.get("holder_cik"),
+        name_of_issuer = str(r["name_of_issuer"])
+        ik = issuer_key_cache.get(name_of_issuer)
+        if ik is None:
+            ik = _issuer_key(name_of_issuer)
+            issuer_key_cache[name_of_issuer] = ik
+        param_batch.append(
+            (
+                r.get("ticker"),
+                r["cusip"],
+                name_of_issuer,
+                ik,
+                r.get("title_of_class", "COM"),
+                r["holder_name"],
+                # holder_cik is part of the PRIMARY KEY; coalesce a missing
+                # CIK to '' so SQLite can dedup it (NULLs are distinct in a
+                # PK, which would let CIK-less filers accumulate dup rows).
+                r.get("holder_cik") or "",
+                int(r["shares"]),
+                float(r["value_usd"]),
                 period_end,
+                filing_date,
+                r["accession_no"],
             )
+        )
+        raw_batch.append(r)
+        if len(param_batch) >= _UPSERT_BATCH_SIZE:
+            count += await _flush_batch()
+            param_batch.clear()
+            raw_batch.clear()
+
+    if param_batch:
+        count += await _flush_batch()
     await c.commit()
     return count
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import replace
 from datetime import date, datetime, timezone
@@ -45,6 +46,54 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/valuation", tags=["valuation"])
 
+# Artifact types consumed by _parse_dcf / _parse_peers / _parse_ddm / _parse_lbo.
+# Unrelated types (news, filings, earnings, catalyst, macro, etc.) are skipped
+# without calling store.get().
+_PRIMARY_VALUATION_TYPES: frozenset[str] = frozenset({"dcf", "comps", "ddm", "lbo"})
+_VALUATION_ARTIFACT_TYPES: frozenset[str] = _PRIMARY_VALUATION_TYPES | frozenset(
+    {"equity_research", "ic_memo"}
+)
+
+
+class _UnsetType:
+    """Sentinel distinguishing an omitted pre-fetched snapshot from a failed/None fetch."""
+
+
+_UNSET = _UnsetType()
+
+
+async def _fetch_canonical_or_none(
+    data_layer: DataLayer | None,
+    data_type: DataType,
+    ticker: str,
+    *,
+    log_label: str,
+    catch_type_error: bool = False,
+) -> Any | None:
+    """Fetch a canonical snapshot, degrading expected provider/validation errors to None."""
+    if data_layer is None:
+        return None
+    try:
+        return await data_layer.fetch_canonical(data_type, ticker)
+    except (ProviderError, ValueError, KeyError, TypeError) as exc:
+        if isinstance(exc, TypeError) and not catch_type_error:
+            raise
+        logger.info("%s failed for %s: %s", log_label, ticker, exc)
+        return None
+
+
+def _extract_financial_data_from_snapshots(
+    fin: Any | None, price: Any | None
+) -> FinancialData | None:
+    """Project pre-fetched canonical (FINANCIALS, PRICE) snapshots into FinancialData."""
+    if fin is None or price is None:
+        return None
+    try:
+        return extract_financial_data(fin, price)
+    except (ProviderError, ValueError, KeyError, TypeError) as exc:
+        logger.info("aggregate: financial-data lookup failed: %s", exc)
+        return None
+
 
 @router.get(
     "/aggregate/{ticker}",
@@ -60,31 +109,52 @@ async def aggregate_for_ticker(ticker: str, request: Request) -> ValuationAggreg
     """
     store = _store(request)
     data_layer = _data_layer(request)
+    fmp_key = _fmp_api_key(request)
 
     ticker = ticker.upper()
-    current_price = await _current_price(ticker, data_layer, fmp_api_key=_fmp_api_key(request))
 
-    dcf, peer_comps, ddm, lbo = await _gather_latest_results(store, ticker)
+    # Fetch each required canonical snapshot once and run independent I/O
+    # (artifact loads, canonical snapshots, and historical EV/EBITDA band)
+    # concurrently in a single gather wave.
+    price_res, fin_res, fwd_res, (dcf, peer_comps, ddm, lbo), ev_band = await asyncio.gather(
+        _fetch_canonical_or_none(
+            data_layer, DataType.PRICE, ticker, log_label="current_price fetch"
+        ),
+        _fetch_canonical_or_none(
+            data_layer,
+            DataType.FINANCIALS,
+            ticker,
+            log_label="aggregate: financial-data lookup",
+            catch_type_error=True,
+        ),
+        _fetch_canonical_or_none(
+            data_layer, DataType.FORWARD_ESTIMATES, ticker, log_label="forward estimates fetch"
+        ),
+        _gather_latest_results(store, ticker),
+        fetch_reverse_multiple_band(ticker, "ev_ebitda", data_layer),
+    )
+
+    current_price = await _current_price(
+        ticker, data_layer, fmp_api_key=fmp_key, price_result=price_res
+    )
     shares = _shares_outstanding(dcf, lbo)
     current_net_debt = _current_net_debt(dcf)
-    forward = await _forward_financials(ticker, data_layer, fmp_api_key=_fmp_api_key(request))
+    forward = await _forward_financials(
+        ticker,
+        data_layer,
+        fmp_api_key=fmp_key,
+        forward_result=fwd_res,
+        financials=fin_res,
+    )
     # Canonical FinancialData: industry/sector for the financial-sector (cash-flow
     # suppression) + cyclical gates, AND the EV/EBITDA TTM denominator (income.ebitda).
     # Was the path-split bug: this route never passed financial_sector, so a bank/insurer
     # got its category-error DCF/EV plotted here even though the report path suppressed
     # them — same ticker, two different football fields (2026-06-24).
-    fd = await _financial_data(ticker, data_layer)
+    fd = _extract_financial_data_from_snapshots(fin_res, price_res)
     industry = fd.market.industry if fd else None
     sector = fd.market.sector if fd else None
     as_of = datetime.now(tz=timezone.utc)
-
-    # Self historical EV/EBITDA band (P25/P75) → revives the EV/EBITDA reverse row
-    # (band × forward consensus EBITDA − current net debt). Previously hardcoded
-    # None, so the row could never fire here even though the band is fully
-    # computable (it powers /historical-bands). p_fcf stays None: forward_fcf is
-    # always None (FMP /analyst-estimates has no FCF field), so band-wiring alone
-    # can't honestly revive P/FCF — that needs a separate forward_fcf source.
-    ev_band = await fetch_reverse_multiple_band(ticker, "ev_ebitda", data_layer)
 
     return aggregate_valuation(
         ticker=ticker,
@@ -107,6 +177,7 @@ async def aggregate_for_ticker(ticker: str, request: Request) -> ValuationAggreg
         forward_fiscal_period=forward.fiscal_period,
         forward_confidence=forward.confidence,
         forward_source=forward.source,
+        # Self historical EV/EBITDA band (P25/P75) → revives the EV/EBITDA reverse row.
         historical_ev_ebitda_band=(ev_band.p25, ev_band.p75) if ev_band else None,
         historical_ev_ebitda_sample_n=ev_band.sample_count if ev_band else None,
         historical_p_fcf_band=None,
@@ -121,7 +192,12 @@ async def aggregate_for_ticker(ticker: str, request: Request) -> ValuationAggreg
 
 
 async def _forward_financials(
-    ticker: str, data_layer: DataLayer | None, *, fmp_api_key: str | None = None
+    ticker: str,
+    data_layer: DataLayer | None,
+    *,
+    fmp_api_key: str | None = None,
+    forward_result: Any = _UNSET,
+    financials: Any = _UNSET,
 ) -> ForwardFinancials:
     """Resolve FY1 forward consensus via DataLayer → the red-line leaf.
 
@@ -142,13 +218,16 @@ async def _forward_financials(
     canonical FINANCIALS snapshot (the provider tag, taken at face value).
     """
     payload: dict[str, Any] | None = None
-    if data_layer is not None:
-        try:
-            result = await data_layer.fetch_canonical(DataType.FORWARD_ESTIMATES, ticker)
-        except (ProviderError, ValueError, KeyError) as exc:
-            logger.info("forward estimates fetch failed for %s: %s", ticker, exc)
-        else:
-            payload = result.payload()
+    if forward_result is _UNSET:
+        if data_layer is not None:
+            try:
+                result = await data_layer.fetch_canonical(DataType.FORWARD_ESTIMATES, ticker)
+            except (ProviderError, ValueError, KeyError) as exc:
+                logger.info("forward estimates fetch failed for %s: %s", ticker, exc)
+            else:
+                payload = result.payload()
+    elif forward_result is not None:
+        payload = forward_result.payload()
 
     # Currency-clean USD anchor for the leaf's FX-mismatch guard. The canonical
     # FINANCIALS snapshot is FX-normalized to USD, so its net_income is USD even
@@ -157,7 +236,7 @@ async def _forward_financials(
     # forward NI from a real one — _forward_to_usd alone is inert here because it
     # reads the post-normalization reporting_currency (already USD).
     trailing_ni_usd, trailing_rev_usd, trailing_eps_usd = await _trailing_usd_anchors(
-        ticker, data_layer
+        ticker, data_layer, financials=financials
     )
     forward = get_forward_financials(
         ticker=ticker,
@@ -167,7 +246,9 @@ async def _forward_financials(
         trailing_revenue_usd=trailing_rev_usd,
         trailing_eps_usd=trailing_eps_usd,
     )
-    forward = await _forward_to_usd(forward, ticker, data_layer, fmp_api_key=fmp_api_key)
+    forward = await _forward_to_usd(
+        forward, ticker, data_layer, fmp_api_key=fmp_api_key, financials=financials
+    )
     if forward.fiscal_period is not None:
         logger.info(
             "forward estimates %s: FY-end %s eps=%s ebitda=%s fcf=%s (confidence=%s)",
@@ -182,7 +263,10 @@ async def _forward_financials(
 
 
 async def _trailing_usd_anchors(
-    ticker: str, data_layer: DataLayer | None
+    ticker: str,
+    data_layer: DataLayer | None,
+    *,
+    financials: Any = _UNSET,
 ) -> tuple[float | None, float | None, float | None]:
     """Currency-clean trailing (net income, revenue, EPS) for the leaf's FX-mismatch guard.
 
@@ -194,13 +278,18 @@ async def _trailing_usd_anchors(
     so the NI/revenue legs stay in-band while the native ``epsAvg`` still leaks.
     (None, None, None) on any fetch failure (the guard then stays inert, never
     fails the forward fetch over a missing anchor)."""
-    if data_layer is None:
-        return None, None, None
-    try:
-        fin = await data_layer.fetch_canonical(DataType.FINANCIALS, ticker)
-    except (ProviderError, ValueError, KeyError) as exc:
-        logger.info("forward guard: trailing anchor lookup failed for %s: %s", ticker, exc)
-        return None, None, None
+    if financials is _UNSET:
+        if data_layer is None:
+            return None, None, None
+        try:
+            fin = await data_layer.fetch_canonical(DataType.FINANCIALS, ticker)
+        except (ProviderError, ValueError, KeyError) as exc:
+            logger.info("forward guard: trailing anchor lookup failed for %s: %s", ticker, exc)
+            return None, None, None
+    else:
+        fin = financials
+        if fin is None:
+            return None, None, None
     ni = getattr(fin, "net_income", None)
     rev = getattr(fin, "revenue", None)
     shares = getattr(fin, "shares_outstanding", None)
@@ -217,7 +306,13 @@ async def _trailing_usd_anchors(
     )
 
 
-async def _financial_data(ticker: str, data_layer: DataLayer | None) -> FinancialData | None:
+async def _financial_data(
+    ticker: str,
+    data_layer: DataLayer | None,
+    *,
+    financials: Any = _UNSET,
+    price: Any = _UNSET,
+) -> FinancialData | None:
     """The canonical FinancialData snapshot, for the aggregate route's gates AND the
     EV/EBITDA TTM denominator.
 
@@ -229,9 +324,19 @@ async def _financial_data(ticker: str, data_layer: DataLayer | None) -> Financia
     if data_layer is None:
         return None
     try:
-        fin = await data_layer.fetch_canonical(DataType.FINANCIALS, ticker)
-        price = await data_layer.fetch_canonical(DataType.PRICE, ticker)
-        return extract_financial_data(fin, price)
+        fin = (
+            await data_layer.fetch_canonical(DataType.FINANCIALS, ticker)
+            if financials is _UNSET
+            else financials
+        )
+        if fin is None:
+            return None
+        price_res = (
+            await data_layer.fetch_canonical(DataType.PRICE, ticker) if price is _UNSET else price
+        )
+        if price_res is None:
+            return None
+        return extract_financial_data(fin, price_res)
     except (ProviderError, ValueError, KeyError, TypeError) as exc:
         logger.info("aggregate: financial-data lookup failed for %s: %s", ticker, exc)
         return None
@@ -243,6 +348,7 @@ async def _forward_to_usd(
     data_layer: DataLayer | None,
     *,
     fmp_api_key: str | None = None,
+    financials: Any = _UNSET,
 ) -> ForwardFinancials:
     """Convert reporting-currency forward EPS / EBITDA / FCF to USD.
 
@@ -260,11 +366,16 @@ async def _forward_to_usd(
     if data_layer is None or not has_value:
         return forward
 
-    try:
-        fin = await data_layer.fetch_canonical(DataType.FINANCIALS, ticker)
-    except (ProviderError, ValueError, KeyError) as exc:
-        logger.info("forward FX: reporting currency lookup failed for %s: %s", ticker, exc)
-        return forward
+    if financials is _UNSET:
+        try:
+            fin = await data_layer.fetch_canonical(DataType.FINANCIALS, ticker)
+        except (ProviderError, ValueError, KeyError) as exc:
+            logger.info("forward FX: reporting currency lookup failed for %s: %s", ticker, exc)
+            return forward
+    else:
+        fin = financials
+        if fin is None:
+            return forward
 
     reporting_ccy = getattr(fin, "reporting_currency", "USD").upper()
     if reporting_ccy == "USD":
@@ -328,7 +439,11 @@ def _fmp_api_key(request: Request) -> str | None:
 
 
 async def _current_price(
-    ticker: str, data_layer: DataLayer | None, *, fmp_api_key: str | None = None
+    ticker: str,
+    data_layer: DataLayer | None,
+    *,
+    fmp_api_key: str | None = None,
+    price_result: Any = _UNSET,
 ) -> float | None:
     """The live price in USD — the basis the football-field valuation methods sit on.
 
@@ -340,13 +455,18 @@ async def _current_price(
     No-op for USD quotes (US issuers, pure ADRs). On an FX miss the price is dropped
     (None) rather than fed cross-currency into the field.
     """
-    if data_layer is None:
-        return None
-    try:
-        result = await data_layer.fetch_canonical(DataType.PRICE, ticker)
-    except (ProviderError, ValueError, KeyError) as exc:
-        logger.info("current_price fetch failed for %s: %s", ticker, exc)
-        return None
+    if price_result is _UNSET:
+        if data_layer is None:
+            return None
+        try:
+            result = await data_layer.fetch_canonical(DataType.PRICE, ticker)
+        except (ProviderError, ValueError, KeyError) as exc:
+            logger.info("current_price fetch failed for %s: %s", ticker, exc)
+            return None
+    else:
+        result = price_result
+        if result is None:
+            return None
     try:
         price = float(result.current_price) if result.current_price is not None else None
     except (TypeError, ValueError):
@@ -377,20 +497,109 @@ async def _current_price(
 async def _gather_latest_results(
     store: ArtifactStore, ticker: str
 ) -> tuple[DCFResult | None, PeerComps | None, DDMResult | None, LBOResult | None]:
-    """Load the most recent artifact of each pipeline type and parse its result."""
+    """Load the most recent artifact of each valuation type concurrently and parse its result."""
     summaries = await store.list_by_ticker(ticker=ticker, include_archived=True, limit=200)
-    latest_by_type: dict[str, Artifact] = {}
+    candidates_by_type: dict[str, list[str]] = {}
     for summary in summaries:
-        if summary.type in latest_by_type:
+        atype = summary.type
+        if atype not in _VALUATION_ARTIFACT_TYPES:
             continue
-        artifact = await store.get(summary.id)
-        if artifact is not None:
-            latest_by_type.setdefault(summary.type, artifact)
+        candidates_by_type.setdefault(atype, []).append(summary.id)
+
+    # Primary valuation artifacts (dcf / comps / ddm / lbo) supersede composite
+    # reports (equity_research / ic_memo) when present and parseable; defer
+    # loading composite reports until primary artifacts have been parsed.
+    primary_ids: list[str] = []
+    for ptype in ("dcf", "comps", "ddm", "lbo"):
+        ids = candidates_by_type.get(ptype)
+        if ids:
+            primary_ids.append(ids[0])
+
+    latest_by_type: dict[str, Artifact] = {}
+    tried: set[str] = set()
+    if primary_ids:
+        loaded = await asyncio.gather(*(store.get(aid) for aid in primary_ids))
+        tried.update(primary_ids)
+        for artifact in loaded:
+            if artifact is not None:
+                latest_by_type.setdefault(artifact.type, artifact)
+
+    async def _load_first_available(atype: str) -> None:
+        if atype in latest_by_type:
+            return
+        for aid in candidates_by_type.get(atype, ()):
+            if aid in tried:
+                continue
+            tried.add(aid)
+            artifact = await store.get(aid)
+            if artifact is not None:
+                latest_by_type.setdefault(artifact.type, artifact)
+                return
 
     dcf = _parse_dcf(latest_by_type)
     peer_comps = _parse_peers(latest_by_type)
     ddm = _parse_ddm(latest_by_type)
     lbo = _parse_lbo(latest_by_type)
+
+    # Drop unparseable primaries so backup primaries and composite reports can fill in.
+    if dcf is None:
+        latest_by_type.pop("dcf", None)
+    if peer_comps is None:
+        latest_by_type.pop("comps", None)
+    if ddm is None:
+        latest_by_type.pop("ddm", None)
+    if lbo is None:
+        latest_by_type.pop("lbo", None)
+
+    # Fallback pass 1: recover any primary missing due to concurrent deletion or parse failure.
+    missing_primaries = [
+        ptype
+        for ptype, parsed in (
+            ("dcf", dcf),
+            ("comps", peer_comps),
+            ("ddm", ddm),
+            ("lbo", lbo),
+        )
+        if parsed is None
+        and ptype not in latest_by_type
+        and any(aid not in tried for aid in candidates_by_type.get(ptype, ()))
+    ]
+    if missing_primaries:
+        await asyncio.gather(*(_load_first_available(ptype) for ptype in missing_primaries))
+        if dcf is None:
+            dcf = _parse_dcf(latest_by_type)
+            if dcf is None:
+                latest_by_type.pop("dcf", None)
+        if peer_comps is None:
+            peer_comps = _parse_peers(latest_by_type)
+            if peer_comps is None:
+                latest_by_type.pop("comps", None)
+        if ddm is None:
+            ddm = _parse_ddm(latest_by_type)
+            if ddm is None:
+                latest_by_type.pop("ddm", None)
+        if lbo is None:
+            lbo = _parse_lbo(latest_by_type)
+            if lbo is None:
+                latest_by_type.pop("lbo", None)
+
+    # Fallback pass 2: lazily load composite reports only when a needed field is still missing.
+    need_eqr = dcf is None or peer_comps is None
+    need_ic = dcf is None or lbo is None
+    if need_eqr or need_ic:
+        composite_loads: list[str] = []
+        if need_eqr:
+            composite_loads.append("equity_research")
+        if need_ic:
+            composite_loads.append("ic_memo")
+        await asyncio.gather(*(_load_first_available(atype) for atype in composite_loads))
+        if dcf is None:
+            dcf = _parse_dcf(latest_by_type)
+        if peer_comps is None:
+            peer_comps = _parse_peers(latest_by_type)
+        if lbo is None:
+            lbo = _parse_lbo(latest_by_type)
+
     return dcf, peer_comps, ddm, lbo
 
 
@@ -499,7 +708,11 @@ def _current_net_debt(dcf: DCFResult | None) -> float | None:
 
 
 async def _current_ev_ebitda_override(
-    ticker: str, data_layer: DataLayer, metric: HistoricalMetricName
+    ticker: str,
+    data_layer: DataLayer,
+    metric: HistoricalMetricName,
+    *,
+    financials: Any = _UNSET,
 ) -> float | None:
     """Canonical TTM current EV/EBITDA for the standalone bands' current point.
 
@@ -519,7 +732,13 @@ async def _current_ev_ebitda_override(
     if metric != "ev_ebitda":
         return None
     try:
-        fin = await data_layer.fetch_canonical(DataType.FINANCIALS, ticker)
+        fin = (
+            await data_layer.fetch_canonical(DataType.FINANCIALS, ticker)
+            if financials is _UNSET
+            else financials
+        )
+        if fin is None:
+            return None
         price = await data_layer.fetch_canonical(DataType.PRICE, ticker)
     except (ProviderError, ValueError, KeyError) as exc:
         logger.info(
@@ -611,22 +830,34 @@ async def historical_bands(
     # endpoint is the matching surface the suppression missed. Return an empty band so
     # the frontend ValuationBandCard hides itself (it requires a finite current). Only
     # ev_ebitda is suppressed — a p_fcf band stays valid. (2026-06-26)
-    if metric == "ev_ebitda" and await _is_balance_sheet_financial_ticker(ticker, data_layer):
-        return HistoricalBandResponse(
-            ticker=ticker,
-            metric=metric,
-            current=None,
-            median=None,
-            p25=None,
-            p75=None,
-            p90=None,
-            timeline=[],
-            sample_count=0,
-            classification="unknown",
+    fin_snapshot: Any = _UNSET
+    if metric == "ev_ebitda":
+        fin_snapshot = await _fetch_canonical_or_none(
+            data_layer,
+            DataType.FINANCIALS,
+            ticker,
+            log_label="historical-bands: financial-sector check",
         )
+        if fin_snapshot is not None and is_balance_sheet_financial(
+            industry=fin_snapshot.industry, sector=fin_snapshot.sector
+        ):
+            return HistoricalBandResponse(
+                ticker=ticker,
+                metric=metric,
+                current=None,
+                median=None,
+                p25=None,
+                p75=None,
+                p90=None,
+                timeline=[],
+                sample_count=0,
+                classification="unknown",
+            )
 
     async def _build() -> dict[str, Any]:
-        override = await _current_ev_ebitda_override(ticker, data_layer, metric)
+        override = await _current_ev_ebitda_override(
+            ticker, data_layer, metric, financials=fin_snapshot
+        )
         band = await compute_bands_via_data_layer(
             ticker, metric, years, data_layer, current_override=override
         )

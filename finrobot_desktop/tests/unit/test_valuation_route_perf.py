@@ -227,6 +227,41 @@ def _make_composite_equity_research(art_id: str, implied_price: float = 850.0) -
     )
 
 
+def _make_composite_ic_memo(art_id: str, implied_price: float = 810.0) -> Artifact:
+    dcf = _make_dcf_artifact("tmp", implied_price=implied_price)
+    lbo = _make_lbo_artifact("tmp")
+    return Artifact(
+        id=art_id,
+        ticker="NVDA",
+        cross_tickers=[],
+        type="ic_memo",
+        inputs=ArtifactInputs(data_source="yfinance", data_fetched_at=NOW, raw_data={}),
+        assumptions=ArtifactAssumptions(parameters={}),
+        compute_version=ArtifactComputeVersion(version="0.1.0", formula_id="ic_memo"),
+        outputs=ArtifactOutputs(
+            structured={
+                "dcf_result": dcf.outputs.structured,
+                "lbo_result": lbo.outputs.structured,
+            }
+        ),
+        meta=ArtifactMeta(created_at=NOW, source="pipeline:ic_memo"),
+    )
+
+
+def _make_corrupt_artifact(art_id: str, atype: str) -> Artifact:
+    return Artifact(
+        id=art_id,
+        ticker="NVDA",
+        cross_tickers=[],
+        type=atype,
+        inputs=ArtifactInputs(data_source="yfinance", data_fetched_at=NOW, raw_data={}),
+        assumptions=ArtifactAssumptions(parameters={}),
+        compute_version=ArtifactComputeVersion(version="0.1.0", formula_id=atype),
+        outputs=ArtifactOutputs(structured={}),
+        meta=ArtifactMeta(created_at=NOW, source=f"pipeline:{atype}"),
+    )
+
+
 class _InstrumentedDataLayer:
     """DataLayer stub recording canonical fetch counts, peak concurrency, and optional latency."""
 
@@ -445,6 +480,169 @@ async def test_gather_latest_results_composite_and_deletion_race_fallback(
         assert len(seen) == len(set(seen))
     finally:
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_gather_latest_results_deleted_comps_or_lbo_falls_back_to_composites() -> None:
+    """Deleted comps/lbo with valid dcf must still lazily load equity_research/ic_memo."""
+
+    class _FakeStore:
+        def __init__(self, summaries: list[Any], artifacts: dict[str, Artifact | None]) -> None:
+            self._summaries = summaries
+            self._artifacts = artifacts
+            self.fetched: list[str] = []
+
+        async def list_by_ticker(self, **_: Any) -> list[Any]:
+            return list(self._summaries)
+
+        async def get(self, artifact_id: str) -> Artifact | None:
+            self.fetched.append(artifact_id)
+            return self._artifacts.get(artifact_id)
+
+    def _sum(aid: str, atype: str) -> Any:
+        return type("Summary", (), {"id": aid, "type": atype})()
+
+    # Deleted comps + valid dcf -> equity_research must supply peer_comps
+    store_comps = _FakeStore(
+        [_sum("dcf_1", "dcf"), _sum("comps_deleted", "comps"), _sum("eqr_1", "equity_research")],
+        {
+            "dcf_1": _make_dcf_artifact("dcf_1", implied_price=920.0),
+            "comps_deleted": None,
+            "eqr_1": _make_composite_equity_research("eqr_1", implied_price=850.0),
+        },
+    )
+    dcf, peer_comps, _ddm, _lbo = await _gather_latest_results(store_comps, "NVDA")  # type: ignore[arg-type]
+    assert dcf is not None and dcf.implied_price == 920.0
+    assert peer_comps is not None and peer_comps.median_pe == 20.0
+    assert store_comps.fetched == ["dcf_1", "comps_deleted", "eqr_1"]
+
+    # Deleted lbo + valid dcf -> ic_memo must supply lbo without fetching equity_research
+    store_lbo = _FakeStore(
+        [_sum("dcf_1", "dcf"), _sum("lbo_deleted", "lbo"), _sum("ic_1", "ic_memo")],
+        {
+            "dcf_1": _make_dcf_artifact("dcf_1", implied_price=920.0),
+            "lbo_deleted": None,
+            "ic_1": _make_composite_ic_memo("ic_1", implied_price=810.0),
+        },
+    )
+    dcf2, _peers2, _ddm2, lbo2 = await _gather_latest_results(store_lbo, "NVDA")  # type: ignore[arg-type]
+    assert dcf2 is not None and dcf2.implied_price == 920.0
+    assert lbo2 is not None and lbo2.irr == 0.21
+    assert store_lbo.fetched == ["dcf_1", "lbo_deleted", "ic_1"]
+
+
+@pytest.mark.asyncio
+async def test_gather_latest_results_does_not_stop_early_before_backup_or_composites() -> None:
+    """Having all 4 primary types early in summaries must not drop later backups or composites."""
+
+    class _FakeStore:
+        def __init__(self, summaries: list[Any], artifacts: dict[str, Artifact | None]) -> None:
+            self._summaries = summaries
+            self._artifacts = artifacts
+            self.fetched: list[str] = []
+
+        async def list_by_ticker(self, **_: Any) -> list[Any]:
+            return list(self._summaries)
+
+        async def get(self, artifact_id: str) -> Artifact | None:
+            self.fetched.append(artifact_id)
+            return self._artifacts.get(artifact_id)
+
+    def _sum(aid: str, atype: str) -> Any:
+        return type("Summary", (), {"id": aid, "type": atype})()
+
+    # Backup lbo appears AFTER all 4 primaries were seen -> backup lbo wins over ic_memo
+    store_backup = _FakeStore(
+        [
+            _sum("dcf_1", "dcf"),
+            _sum("comps_1", "comps"),
+            _sum("ddm_1", "ddm"),
+            _sum("lbo_deleted", "lbo"),
+            _sum("lbo_backup", "lbo"),
+            _sum("ic_1", "ic_memo"),
+        ],
+        {
+            "dcf_1": _make_dcf_artifact("dcf_1"),
+            "comps_1": _make_comps_artifact("comps_1"),
+            "ddm_1": _make_corrupt_artifact("ddm_1", "ddm"),
+            "lbo_deleted": None,
+            "lbo_backup": _make_lbo_artifact("lbo_backup"),
+            "ic_1": _make_composite_ic_memo("ic_1", implied_price=700.0),
+        },
+    )
+    dcf, peer_comps, _ddm, lbo = await _gather_latest_results(store_backup, "NVDA")  # type: ignore[arg-type]
+    assert dcf is not None and dcf.implied_price == 920.0
+    assert peer_comps is not None and peer_comps.median_pe == 20.0
+    assert lbo is not None and lbo.irr == 0.21
+    assert "lbo_backup" in store_backup.fetched
+    assert "ic_1" not in store_backup.fetched
+
+    # Both lbo_deleted and lbo_backup return None -> ic_1 (which came after both) recovers lbo
+    store_composite = _FakeStore(
+        [
+            _sum("dcf_1", "dcf"),
+            _sum("comps_1", "comps"),
+            _sum("ddm_1", "ddm"),
+            _sum("lbo_deleted", "lbo"),
+            _sum("lbo_backup", "lbo"),
+            _sum("ic_1", "ic_memo"),
+        ],
+        {
+            "dcf_1": _make_dcf_artifact("dcf_1"),
+            "comps_1": _make_comps_artifact("comps_1"),
+            "ddm_1": _make_corrupt_artifact("ddm_1", "ddm"),
+            "lbo_deleted": None,
+            "lbo_backup": None,
+            "ic_1": _make_composite_ic_memo("ic_1", implied_price=700.0),
+        },
+    )
+    _dcf2, _peers2, _ddm2, lbo2 = await _gather_latest_results(store_composite, "NVDA")  # type: ignore[arg-type]
+    assert lbo2 is not None and lbo2.irr == 0.21
+    assert "ic_1" in store_composite.fetched
+
+
+@pytest.mark.asyncio
+async def test_gather_latest_results_unparseable_primaries_fall_back_to_composites() -> None:
+    """Corrupt/schema-drifted primary artifacts must fall back to parseable composite reports."""
+
+    class _FakeStore:
+        def __init__(self, summaries: list[Any], artifacts: dict[str, Artifact | None]) -> None:
+            self._summaries = summaries
+            self._artifacts = artifacts
+            self.fetched: list[str] = []
+
+        async def list_by_ticker(self, **_: Any) -> list[Any]:
+            return list(self._summaries)
+
+        async def get(self, artifact_id: str) -> Artifact | None:
+            self.fetched.append(artifact_id)
+            return self._artifacts.get(artifact_id)
+
+    def _sum(aid: str, atype: str) -> Any:
+        return type("Summary", (), {"id": aid, "type": atype})()
+
+    # Corrupt dcf + corrupt comps + corrupt lbo -> recovers dcf/peers from eqr and lbo from ic_memo
+    store = _FakeStore(
+        [
+            _sum("dcf_corrupt", "dcf"),
+            _sum("comps_corrupt", "comps"),
+            _sum("lbo_corrupt", "lbo"),
+            _sum("eqr_1", "equity_research"),
+            _sum("ic_1", "ic_memo"),
+        ],
+        {
+            "dcf_corrupt": _make_corrupt_artifact("dcf_corrupt", "dcf"),
+            "comps_corrupt": _make_corrupt_artifact("comps_corrupt", "comps"),
+            "lbo_corrupt": _make_corrupt_artifact("lbo_corrupt", "lbo"),
+            "eqr_1": _make_composite_equity_research("eqr_1", implied_price=850.0),
+            "ic_1": _make_composite_ic_memo("ic_1", implied_price=810.0),
+        },
+    )
+    dcf, peer_comps, _ddm, lbo = await _gather_latest_results(store, "NVDA")  # type: ignore[arg-type]
+    assert dcf is not None and dcf.implied_price == 850.0
+    assert peer_comps is not None and peer_comps.median_pe == 20.0
+    assert lbo is not None and lbo.irr == 0.21
+    assert set(store.fetched) == {"dcf_corrupt", "comps_corrupt", "lbo_corrupt", "eqr_1", "ic_1"}
 
 
 @pytest.mark.asyncio

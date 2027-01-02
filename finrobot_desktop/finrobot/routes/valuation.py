@@ -505,25 +505,15 @@ async def _gather_latest_results(
         if atype not in _VALUATION_ARTIFACT_TYPES:
             continue
         candidates_by_type.setdefault(atype, []).append(summary.id)
-        if all(ptype in candidates_by_type for ptype in _PRIMARY_VALUATION_TYPES):
-            break
 
     # Primary valuation artifacts (dcf / comps / ddm / lbo) supersede composite
-    # reports (equity_research / ic_memo) when present; skip loading composite
-    # reports whose outputs are already shadowed by primary artifacts.
+    # reports (equity_research / ic_memo) when present and parseable; defer
+    # loading composite reports until primary artifacts have been parsed.
     primary_ids: list[str] = []
     for ptype in ("dcf", "comps", "ddm", "lbo"):
         ids = candidates_by_type.get(ptype)
         if ids:
             primary_ids.append(ids[0])
-    if (
-        "dcf" not in candidates_by_type or "comps" not in candidates_by_type
-    ) and "equity_research" in candidates_by_type:
-        primary_ids.append(candidates_by_type["equity_research"][0])
-    if (
-        "dcf" not in candidates_by_type or "lbo" not in candidates_by_type
-    ) and "ic_memo" in candidates_by_type:
-        primary_ids.append(candidates_by_type["ic_memo"][0])
 
     latest_by_type: dict[str, Artifact] = {}
     tried: set[str] = set()
@@ -534,11 +524,9 @@ async def _gather_latest_results(
             if artifact is not None:
                 latest_by_type.setdefault(artifact.type, artifact)
 
-    # Fallback if a latest artifact returned None (concurrent deletion/corruption)
-    # or a composite report became needed after a primary artifact failed to load.
-    for atype in ("dcf", "comps", "ddm", "lbo"):
+    async def _load_first_available(atype: str) -> None:
         if atype in latest_by_type:
-            continue
+            return
         for aid in candidates_by_type.get(atype, ()):
             if aid in tried:
                 continue
@@ -546,32 +534,72 @@ async def _gather_latest_results(
             artifact = await store.get(aid)
             if artifact is not None:
                 latest_by_type.setdefault(artifact.type, artifact)
-                break
-
-    if "dcf" not in latest_by_type and "equity_research" not in latest_by_type:
-        for aid in candidates_by_type.get("equity_research", ()):
-            if aid in tried:
-                continue
-            tried.add(aid)
-            artifact = await store.get(aid)
-            if artifact is not None:
-                latest_by_type.setdefault(artifact.type, artifact)
-                break
-
-    if "dcf" not in latest_by_type and "ic_memo" not in latest_by_type:
-        for aid in candidates_by_type.get("ic_memo", ()):
-            if aid in tried:
-                continue
-            tried.add(aid)
-            artifact = await store.get(aid)
-            if artifact is not None:
-                latest_by_type.setdefault(artifact.type, artifact)
-                break
+                return
 
     dcf = _parse_dcf(latest_by_type)
     peer_comps = _parse_peers(latest_by_type)
     ddm = _parse_ddm(latest_by_type)
     lbo = _parse_lbo(latest_by_type)
+
+    # Drop unparseable primaries so backup primaries and composite reports can fill in.
+    if dcf is None:
+        latest_by_type.pop("dcf", None)
+    if peer_comps is None:
+        latest_by_type.pop("comps", None)
+    if ddm is None:
+        latest_by_type.pop("ddm", None)
+    if lbo is None:
+        latest_by_type.pop("lbo", None)
+
+    # Fallback pass 1: recover any primary missing due to concurrent deletion or parse failure.
+    missing_primaries = [
+        ptype
+        for ptype, parsed in (
+            ("dcf", dcf),
+            ("comps", peer_comps),
+            ("ddm", ddm),
+            ("lbo", lbo),
+        )
+        if parsed is None
+        and ptype not in latest_by_type
+        and any(aid not in tried for aid in candidates_by_type.get(ptype, ()))
+    ]
+    if missing_primaries:
+        await asyncio.gather(*(_load_first_available(ptype) for ptype in missing_primaries))
+        if dcf is None:
+            dcf = _parse_dcf(latest_by_type)
+            if dcf is None:
+                latest_by_type.pop("dcf", None)
+        if peer_comps is None:
+            peer_comps = _parse_peers(latest_by_type)
+            if peer_comps is None:
+                latest_by_type.pop("comps", None)
+        if ddm is None:
+            ddm = _parse_ddm(latest_by_type)
+            if ddm is None:
+                latest_by_type.pop("ddm", None)
+        if lbo is None:
+            lbo = _parse_lbo(latest_by_type)
+            if lbo is None:
+                latest_by_type.pop("lbo", None)
+
+    # Fallback pass 2: lazily load composite reports only when a needed field is still missing.
+    need_eqr = dcf is None or peer_comps is None
+    need_ic = dcf is None or lbo is None
+    if need_eqr or need_ic:
+        composite_loads: list[str] = []
+        if need_eqr:
+            composite_loads.append("equity_research")
+        if need_ic:
+            composite_loads.append("ic_memo")
+        await asyncio.gather(*(_load_first_available(atype) for atype in composite_loads))
+        if dcf is None:
+            dcf = _parse_dcf(latest_by_type)
+        if peer_comps is None:
+            peer_comps = _parse_peers(latest_by_type)
+        if lbo is None:
+            lbo = _parse_lbo(latest_by_type)
+
     return dcf, peer_comps, ddm, lbo
 
 

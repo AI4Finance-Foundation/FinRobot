@@ -96,6 +96,26 @@ class TestProviderErrorOnBadQuote:
             await fetch_fx_rate_to_usd("GBP")
 
     @pytest.mark.asyncio
+    async def test_inf_quote_raises(self, monkeypatch):
+        monkeypatch.setattr(fx_module.yf, "Ticker", lambda _: _FakeTicker(float("inf")))
+        with pytest.raises(ProviderError):
+            await fetch_fx_rate_to_usd("EUR")
+
+    @pytest.mark.asyncio
+    async def test_yfinance_inf_falls_back_to_fmp(self, monkeypatch):
+        """A non-finite yfinance quote must be rejected so the FMP fallback can recover."""
+        monkeypatch.setattr(fx_module.yf, "Ticker", lambda _: _FakeTicker(float("inf")))
+
+        async def _fake_fmp(from_ccy, api_key):
+            assert from_ccy == "EUR"
+            assert api_key == "key123"
+            return 1.08
+
+        monkeypatch.setattr(fx_module, "_fmp_fx_rate_to_usd", _fake_fmp)
+        rate = await fetch_fx_rate_to_usd("EUR", fmp_api_key="key123")
+        assert rate == pytest.approx(1.08)
+
+    @pytest.mark.asyncio
     async def test_attribute_error_raises_provider_error(self, monkeypatch):
         """yfinance occasionally returns a Ticker whose fast_info raises on
         attribute access (rate-limited, partial data). Treat as no-quote."""
@@ -268,6 +288,11 @@ class TestFmpQuotePriceBody:
         client = _FakeClient(_FakeResp(json_data=[{"price": float("nan")}]))
         assert await _quote(client) is None
 
+    @pytest.mark.asyncio
+    async def test_inf_price_returns_none(self):
+        client = _FakeClient(_FakeResp(json_data=[{"price": float("inf")}]))
+        assert await _quote(client) is None
+
 
 class TestFmpFxRateDirectPair:
     @pytest.mark.asyncio
@@ -299,6 +324,16 @@ class TestFmpFxRateDirectPair:
 
         async def _quote(client, pair, api_key):
             return 0.0 if pair == "USDCNY" else None
+
+        monkeypatch.setattr(fx_module, "_fmp_quote_price", _quote)
+        assert await fx_module._fmp_fx_rate_to_usd("CNY", "key") is None
+
+    @pytest.mark.asyncio
+    async def test_inverse_overflow_returns_none(self, monkeypatch):
+        """An extremely small inverse quote whose reciprocal overflows to +inf must be rejected."""
+
+        async def _quote(client, pair, api_key):
+            return 1e-310 if pair == "USDCNY" else None
 
         monkeypatch.setattr(fx_module, "_fmp_quote_price", _quote)
         assert await fx_module._fmp_fx_rate_to_usd("CNY", "key") is None

@@ -181,6 +181,12 @@ def test_nonpositive_rate_raises():
         normalize_canonical_financials_currency(_tsm_canonical_twd(), 0.0)
 
 
+@pytest.mark.parametrize("bad_rate", [float("inf"), float("-inf"), float("nan")])
+def test_nonfinite_rate_raises(bad_rate: float):
+    with pytest.raises(ValueError, match="positive and finite"):
+        normalize_canonical_financials_currency(_tsm_canonical_twd(), bad_rate)
+
+
 def test_adr_dividend_per_share_reconciled_to_quote_unit():
     """ADR per-ordinary vs per-ADR DPS reconciliation (TSM 2026-07-02): the provider
     per-share DPS is per-ORDINARY-share (22 TWD) while the untouched price is per-ADR

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 
 import httpx
@@ -112,7 +113,7 @@ def _yf_spot(ticker: str) -> float | None:
         value = float(price)
     except (TypeError, ValueError):
         return None
-    if value <= 0 or value != value:  # NaN guard
+    if not math.isfinite(value) or value <= 0:
         return None
     return value
 
@@ -136,7 +137,7 @@ async def _fmp_quote_price(client: httpx.AsyncClient, pair: str, api_key: str) -
         value = float(price)
     except (TypeError, ValueError):
         return None
-    if value <= 0 or value != value:  # NaN guard
+    if not math.isfinite(value) or value <= 0:
         return None
     return value
 
@@ -156,7 +157,9 @@ async def _fmp_fx_rate_to_usd(from_ccy: str, api_key: str) -> float | None:
             return direct
         inverse = await _fmp_quote_price(client, f"USD{src}", api_key)
         if inverse is not None and inverse > 0:
-            return 1.0 / inverse
+            inverted = 1.0 / inverse
+            if math.isfinite(inverted) and inverted > 0:
+                return inverted
     return None
 
 

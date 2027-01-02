@@ -20,6 +20,8 @@ analyst's eye, never rewrite a number on a guess.
 
 from __future__ import annotations
 
+import math
+
 from finrobot.engine.data.normalize.contracts import NormalizedFinancials
 from finrobot.engine.primitives.dividend import reconcile_per_share_dividend_to_quote_unit
 
@@ -62,12 +64,12 @@ def normalize_canonical_financials_currency(
         input is returned unchanged (US issuers and local listings — no copy).
 
     Raises:
-        ValueError: if ``reporting_to_quote_rate`` is non-positive or NaN (only
-        checked on the conversion path, never on the no-op fast path).
+        ValueError: if ``reporting_to_quote_rate`` is non-positive or non-finite
+        (only checked on the conversion path, never on the no-op fast path).
     """
     if financials.reporting_currency.upper() == financials.quote_currency.upper():
         return financials
-    if reporting_to_quote_rate <= 0 or reporting_to_quote_rate != reporting_to_quote_rate:
+    if not math.isfinite(reporting_to_quote_rate) or reporting_to_quote_rate <= 0:
         raise ValueError(
             f"reporting_to_quote_rate must be positive and finite, got "
             f"{reporting_to_quote_rate!r} for {financials.ticker} "

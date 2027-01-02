@@ -299,3 +299,174 @@ async def test_completion_marker_roundtrip(_isolated_cache) -> None:  # type: ig
     assert await cache_mod.is_period_complete(date(2026, 3, 31)) is True
     # A different, unmarked quarter stays incomplete.
     assert await cache_mod.is_period_complete("2025-12-31") is False
+
+
+@pytest.mark.asyncio
+async def test_bulk_upsert_chunked_and_isolates_bad_sqlite_rows(
+    _isolated_cache, monkeypatch: pytest.MonkeyPatch
+) -> None:  # type: ignore[no-untyped-def]
+    """Chunked executemany streams generators, preserves exact row count, and
+    isolates sqlite3.Error rows mid-batch without losing surrounding valid rows."""
+    monkeypatch.setattr(cache_mod, "_UPSERT_BATCH_SIZE", 3)
+
+    def _gen():  # type: ignore[no-untyped-def]
+        yield _row(holder_cik="1", shares=100, value_usd=1000.0)
+        yield _row(holder_cik="2", shares=200, value_usd=2000.0)
+        # Bad row: cusip=None violates NOT NULL -> triggers sqlite3.IntegrityError mid-chunk
+        yield _row(cusip=None, holder_cik="3", shares=300, value_usd=3000.0)
+        yield _row(holder_cik="1", shares=150, value_usd=1500.0)  # idempotent update
+        yield _row(holder_cik="4", shares=400, value_usd=4000.0)
+        yield _row(holder_cik="", shares=50, value_usd=500.0)  # empty CIK coalesced to ''
+        yield _row(holder_cik="5", shares=500, value_usd=5000.0)
+
+    touched = await cache_mod.bulk_upsert_holdings(_gen())
+    assert touched == 6  # 7 yielded minus 1 bad row
+    rows = await cache_mod.lookup_holders_for_ticker("NVDA", limit=10)
+    by_cik = {r["holder_cik"]: r for r in rows}
+    assert set(by_cik.keys()) == {"1", "2", "4", "", "5"}
+    assert by_cik["1"]["shares"] == 150
+    assert by_cik[""]["shares"] == 50
+
+
+@pytest.mark.asyncio
+async def test_qoq_multi_class_empty_cik_three_quarters_and_disjoint_union(
+    _isolated_cache,
+) -> None:  # type: ignore[no-untyped-def]
+    """Verify QoQ lookup across multiple title_of_class per holder_cik, empty
+    holder_cik, three quarters (must diff against immediate prior), disjoint
+    ticker vs ticker-IS-NULL UNION ALL rows, explicit period_end, and limit <= 0."""
+    await cache_mod.bulk_upsert_holdings(
+        [
+            # Q3 2025 (oldest quarter)
+            _row(
+                ticker=None,
+                holder_cik="A",
+                title_of_class="COM",
+                period_end=date(2025, 9, 30),
+                shares=5,
+                value_usd=50.0,
+            ),
+            # Q4 2025 (prior to Q1 2026)
+            _row(
+                ticker=None,
+                holder_cik="A",
+                title_of_class="COM",
+                period_end=date(2025, 12, 31),
+                shares=10,
+                value_usd=100.0,
+            ),
+            _row(
+                ticker=None,
+                holder_cik="A",
+                title_of_class="CL A",
+                period_end=date(2025, 12, 31),
+                shares=40,
+                value_usd=400.0,
+            ),
+            _row(
+                ticker=None,
+                holder_cik="",
+                title_of_class="COM",
+                period_end=date(2025, 12, 31),
+                shares=25,
+                value_usd=250.0,
+            ),
+            # Q1 2026 (mixed ticker='NVDA' and ticker=None with issuer_key='nvidia')
+            _row(
+                ticker="NVDA",
+                holder_cik="A",
+                title_of_class="COM",
+                period_end=date(2026, 3, 31),
+                shares=20,
+                value_usd=2000.0,
+            ),
+            _row(
+                ticker=None,
+                holder_cik="A",
+                title_of_class="CL A",
+                period_end=date(2026, 3, 31),
+                shares=30,
+                value_usd=1500.0,
+            ),
+            _row(
+                ticker=None,
+                holder_cik="",
+                title_of_class="COM",
+                period_end=date(2026, 3, 31),
+                shares=50,
+                value_usd=900.0,
+            ),
+            _row(
+                ticker="NVDA",
+                holder_cik="NEW",
+                title_of_class="COM",
+                period_end=date(2026, 3, 31),
+                shares=100,
+                value_usd=3000.0,
+            ),
+        ]
+    )
+
+    assert await cache_mod.lookup_holders_for_ticker("NVDA", limit=0) == []
+    assert await cache_mod.lookup_holders_for_ticker("NVDA", limit=-1) == []
+
+    rows = await cache_mod.lookup_holders_for_ticker(
+        "NVDA", issuer_name="NVIDIA Corporation", period_end=date(2026, 3, 31), limit=10
+    )
+    by_key = {(r["holder_cik"], r["title_of_class"]): r for r in rows}
+    # Ordered by value_usd DESC across both UNION ALL branches
+    assert [r["value_usd"] for r in rows] == [3000.0, 2000.0, 1500.0, 900.0]
+    # QoQ compares against Q4 2025 (10 -> 20 = +100%), NOT Q3 2025 (5 -> 20 = +300%)
+    assert by_key[("A", "COM")]["shares_change_pct"] == 100.0
+    assert by_key[("A", "CL A")]["shares_change_pct"] == -25.0
+    assert by_key[("", "COM")]["shares_change_pct"] == 100.0
+    assert by_key[("NEW", "COM")]["shares_change_pct"] is None
+
+    # Explicit lookup on Q4 2025 diffs against Q3 2025 (5 -> 10 = +100%)
+    q4_rows = await cache_mod.lookup_holders_for_ticker(
+        "NVDA", issuer_name="NVIDIA Corporation", period_end=date(2025, 12, 31), limit=10
+    )
+    q4_by_key = {(r["holder_cik"], r["title_of_class"]): r for r in q4_rows}
+    assert q4_by_key[("A", "COM")]["shares_change_pct"] == 100.0
+    assert q4_by_key[("A", "CL A")]["shares_change_pct"] is None
+
+
+@pytest.mark.asyncio
+async def test_query_plan_avoids_full_quarter_scan_and_temp_sort(_isolated_cache) -> None:  # type: ignore[no-untyped-def]
+    """EXPLAIN QUERY PLAN regression check: Top-K lookup for both ticker-only
+    and production ticker-IS-NULL + issuer_key paths must use composite indexes
+    without falling back to idx_holdings_period or TEMP B-TREE sorting."""
+    c = await cache_mod._conn()
+    plans = [
+        (
+            """
+            SELECT holder_name, holder_cik, shares, value_usd, period_end,
+                   filing_date, accession_no, name_of_issuer, cusip, title_of_class
+            FROM holdings WHERE ticker = ? AND period_end = ?
+            ORDER BY value_usd DESC LIMIT ?
+            """,
+            ("NVDA", "2026-03-31", 20),
+        ),
+        (
+            """
+            SELECT holder_name, holder_cik, shares, value_usd, period_end,
+                   filing_date, accession_no, name_of_issuer, cusip, title_of_class
+            FROM (
+                SELECT holder_name, holder_cik, shares, value_usd, period_end,
+                       filing_date, accession_no, name_of_issuer, cusip, title_of_class
+                FROM holdings WHERE ticker = ? AND period_end = ?
+                UNION ALL
+                SELECT holder_name, holder_cik, shares, value_usd, period_end,
+                       filing_date, accession_no, name_of_issuer, cusip, title_of_class
+                FROM holdings WHERE ticker IS NULL AND issuer_key = ? AND period_end = ?
+            ) ORDER BY value_usd DESC LIMIT ?
+            """,
+            ("NVDA", "2026-03-31", "nvidia", "2026-03-31", 20),
+        ),
+    ]
+    for sql, params in plans:
+        async with c.execute(f"EXPLAIN QUERY PLAN {sql}", params) as cur:
+            details = " | ".join(str(r[3]) for r in await cur.fetchall())
+        assert "idx_holdings_period" not in details, details
+        assert "TEMP B-TREE" not in details, details
+        assert "MERGE (UNION ALL)" in details or "idx_holdings_ticker" in details

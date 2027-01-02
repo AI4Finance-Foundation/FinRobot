@@ -432,7 +432,9 @@ class SymbolIndex:
                 vocab_sorted = self._vocab_sorted
                 lo = bisect_left(vocab_sorted, q_word)
                 upper = _prefix_upper(q_word)
-                hi = bisect_left(vocab_sorted, upper, lo) if upper is not None else len(vocab_sorted)
+                hi = (
+                    bisect_left(vocab_sorted, upper, lo) if upper is not None else len(vocab_sorted)
+                )
                 v_post = self._vocab_postings
                 for k in range(lo, hi):
                     tau_score, tau_sym = self._scan_ranked(

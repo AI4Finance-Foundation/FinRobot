@@ -24,6 +24,7 @@ import logging
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Any, cast
 
 from finrobot.artifact.models import ArtifactSummary
 from finrobot.artifact.store import ArtifactStore
@@ -141,30 +142,44 @@ async def build_overview(
             cache_only=cache_only,
         )
 
-    latest_runs = {}
-    if run_store is not None:
+    async def _load_latest_runs() -> dict[str, RunRecord]:
+        if run_store is None:
+            return {}
         try:
-            latest_runs = await run_store.latest_runs_by_ticker(tickers)
+            return await run_store.latest_runs_by_ticker(tickers)
         except (sqlite3.Error, RuntimeError, OSError) as exc:
             logger.warning("Coverage overview run-status lookup failed: %s", exc)
+            return {}
 
     # Only the network path needs throttling; cache reads are cheap. A shared
     # semaphore caps concurrent outbound market fan-outs across the whole group.
     sem = None if cache_only else asyncio.Semaphore(_MARKET_FANOUT_CONCURRENCY)
-    rows = await asyncio.gather(
+    # Overlap the batch run-store lookup with per-ticker research + market I/O;
+    # latest_run is only needed after both have finished to stamp run_status and
+    # recompute needs_refresh.
+    gathered = await asyncio.gather(
+        _load_latest_runs(),
         *(
             _assemble_row(
                 t,
                 artifact_store=artifact_store,
                 data_layer=data_layer,
-                latest_run=latest_runs.get(t.upper()),
+                latest_run=None,
                 now=now,
                 cache_only=cache_only,
                 market_sem=sem,
             )
             for t in tickers
-        )
+        ),
     )
+    latest_runs = cast(dict[str, RunRecord], gathered[0])
+    rows = cast(list[CoverageRow], list(gathered[1:]))
+    for row in rows:
+        latest_run = latest_runs.get(row.ticker)
+        if latest_run is not None:
+            row.run_status = latest_run.status
+            row.run_error = latest_run.error
+            row.needs_refresh = _needs_refresh(row)
     partial = any(r.warnings for r in rows)
     # A network refresh that touched no provider for ANY row's price — every row
     # was a closed-market calendar no-op. Drives the client's "已是最新收盘"
@@ -195,27 +210,31 @@ async def _assemble_row(
     ticker = ticker.upper()
     row = CoverageRow(ticker=ticker)
 
-    # 1. Research side — local SQLite, cheap. Newest-first (store sorts DESC).
-    try:
-        summaries = await artifact_store.list_by_ticker(
-            ticker=ticker, include_archived=False, limit=200
-        )
-    except (sqlite3.Error, RuntimeError, OSError) as exc:
-        summaries = []
-        row.warnings.append(f"Failed to read research for {ticker}: {exc}")
-    _apply_research_fields(row, summaries)
+    async def _load_research() -> tuple[list[ArtifactSummary], str | None]:
+        try:
+            found = await artifact_store.list_by_ticker(
+                ticker=ticker, include_archived=False, limit=200
+            )
+            return found, None
+        except (sqlite3.Error, RuntimeError, OSError) as exc:
+            return [], f"Failed to read research for {ticker}: {exc}"
 
-    # 2. Market side — degradable independently of the research side. The
-    # cache-only path reads local SQLite (instant, last-known snapshot); the
-    # network path is throttled by the shared semaphore so a big group can't
-    # saturate the provider chain.
-    if cache_only:
-        await _apply_market_fields(row, ticker, data_layer, now=now, cache_only=True)
-    elif market_sem is not None:
-        async with market_sem:
+    async def _load_market() -> None:
+        if cache_only:
+            await _apply_market_fields(row, ticker, data_layer, now=now, cache_only=True)
+        elif market_sem is not None:
+            async with market_sem:
+                await _apply_market_fields(row, ticker, data_layer, now=now, cache_only=False)
+        else:
             await _apply_market_fields(row, ticker, data_layer, now=now, cache_only=False)
-    else:
-        await _apply_market_fields(row, ticker, data_layer, now=now, cache_only=False)
+
+    # 1 & 2. Research (local SQLite) and market (canonical cache / provider chain)
+    # are independent — overlap them concurrently, then apply research fields and
+    # any research warning first so row.warnings ordering stays deterministic.
+    (summaries, research_warning), _ = await asyncio.gather(_load_research(), _load_market())
+    _apply_research_fields(row, summaries)
+    if research_warning is not None:
+        row.warnings.insert(0, research_warning)
 
     # The live PRICE canonical is NEVER FX-normalized — the FX gate is
     # FINANCIALS-only ("PRICE is unaffected", layer._apply_canonical_fx) — so for a
@@ -370,11 +389,13 @@ async def _apply_market_fields(
     # Whether that price is a live intraday quote vs a settled close is the
     # orthogonal calendar/clock-aware ``session_state`` (set further below).
     if cache_only:
-        price_hit = await data_layer.read_canonical_cached(DataType.PRICE, ticker)
+        price_hit, fin_hit = await asyncio.gather(
+            data_layer.read_canonical_cached(DataType.PRICE, ticker),
+            data_layer.read_canonical_cached(DataType.FINANCIALS, ticker),
+        )
         if price_hit is not None:
             price_norm, price_stale = price_hit
             row.market_stale = row.market_stale or price_stale
-        fin_hit = await data_layer.read_canonical_cached(DataType.FINANCIALS, ticker)
         if fin_hit is not None:
             fin_norm, fin_stale = fin_hit
             row.market_stale = row.market_stale or fin_stale
@@ -387,29 +408,46 @@ async def _apply_market_fields(
         # / a newer close has settled) and None (unresolvable exchange) fall
         # through to a real fetch. Closed markets are ~70% of the week → that
         # fraction of refreshes costs zero provider calls.
-        price_hit = await data_layer.read_canonical_cached(DataType.PRICE, ticker)
-        if price_hit is not None:
-            cached_price, _ = price_hit
-            if (
-                has_newer_session_since(
-                    cached_price.provenance.as_of,
-                    ticker=ticker,
-                    exchange=cached_price.exchange,
-                    now=now,
-                )
-                is False
-            ):
-                price_norm = cached_price
-                row.market_refresh_noop = True
-        if price_norm is None:
+        #
+        # Overlap the PRICE cache-check/fetch branch with the independent
+        # FINANCIALS fetch, then record any degradation warnings in deterministic
+        # quotes-before-financials order.
+        async def _resolve_price() -> tuple[Any, bool, str | None]:
+            hit = await data_layer.read_canonical_cached(DataType.PRICE, ticker)
+            if hit is not None:
+                cached_price, _ = hit
+                if (
+                    has_newer_session_since(
+                        cached_price.provenance.as_of,
+                        ticker=ticker,
+                        exchange=cached_price.exchange,
+                        now=now,
+                    )
+                    is False
+                ):
+                    return cached_price, True, None
             try:
-                price_norm = await data_layer.fetch_canonical(DataType.PRICE, ticker)
+                fetched = await data_layer.fetch_canonical(DataType.PRICE, ticker)
+                return fetched, False, None
             except _MARKET_DEGRADABLE as exc:
-                row.warnings.append(f"Failed to fetch quotes for {ticker}: {exc}")
-        try:
-            fin_norm = await data_layer.fetch_canonical(DataType.FINANCIALS, ticker)
-        except _MARKET_DEGRADABLE as exc:
-            row.warnings.append(f"Failed to fetch financials for {ticker}: {exc}")
+                return None, False, f"Failed to fetch quotes for {ticker}: {exc}"
+
+        async def _resolve_financials() -> tuple[Any, str | None]:
+            try:
+                fetched = await data_layer.fetch_canonical(DataType.FINANCIALS, ticker)
+                return fetched, None
+            except _MARKET_DEGRADABLE as exc:
+                return None, f"Failed to fetch financials for {ticker}: {exc}"
+
+        (price_norm, is_noop, price_warning), (fin_norm, fin_warning) = await asyncio.gather(
+            _resolve_price(), _resolve_financials()
+        )
+        if is_noop:
+            row.market_refresh_noop = True
+        if price_warning is not None:
+            row.warnings.append(price_warning)
+        if fin_warning is not None:
+            row.warnings.append(fin_warning)
 
     if price_norm is not None:
         prov = price_norm.provenance

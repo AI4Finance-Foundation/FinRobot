@@ -623,3 +623,56 @@ class TestMaterialChange:
             "art_v2", _inputs(beta=1.1), recommendation="SELL", current_price=170.0
         )
         assert build_semantic_delta(a, b).material_change is True
+
+
+class TestAttributionFallbackAndCagrGuards:
+    """Regression tests for attribution parameter fallback and degenerate CAGR inputs."""
+
+    def test_terminal_growth_attribution_falls_back_to_artifact_parameters(self) -> None:
+        """When b's DCFResult dump omits the nested 'inputs' dict, terminal_growth
+        attribution must fall back to _dcf_inputs_dump(b) rather than dropping the
+        entire move into the residual."""
+        a_inp = _inputs()
+        b_inp = _inputs().model_copy(update={"terminal_growth_rate": 0.035})
+        a = _equity_artifact("art_v1", a_inp, recommendation="BUY", current_price=170.0)
+        b = _equity_artifact("art_v2", b_inp, recommendation="BUY", current_price=170.0)
+        # Simulate an artifact whose financial_modeling payload omits nested 'inputs'.
+        fm = b.outputs.structured["financial_modeling"]
+        assert isinstance(fm, dict)
+        fm.pop("inputs", None)
+
+        delta = build_semantic_delta(a, b)
+        attr = delta.attribution
+        assert attr.available is True
+        tg_items = [it for it in attr.items if it.driver_key == "terminal_growth"]
+        assert len(tg_items) == 1
+        assert tg_items[0].contribution > 0
+        assert abs(attr.residual) < max(1.0, abs(attr.total_change) * 0.05)
+
+    def test_negative_cagr_product_does_not_raise_type_error(self) -> None:
+        """Growth schedules whose factor (1 + r) drops <= 0 (e.g. extreme negative
+        rates yielding a negative product) must return None instead of crashing
+        build_semantic_delta with TypeError on complex ** float."""
+        a = _equity_artifact("art_v1", _inputs(), recommendation="BUY", current_price=170.0)
+        b = _equity_artifact("art_v2", _inputs(), recommendation="BUY", current_price=170.0)
+        assert isinstance(a.assumptions.parameters, dict)
+        a.assumptions.parameters["revenue_growth_rates"] = [-0.5, -2.5]
+
+        delta = build_semantic_delta(a, b)
+        cagr_row = next(it for it in delta.drivers if it.key == "revenue_cagr")
+        assert cagr_row.old_value is None
+        assert cagr_row.new_value is not None
+        assert cagr_row.direction == "added"
+
+    def test_double_negative_cagr_and_non_finite_rates_return_none(self) -> None:
+        """Two negative factors (product > 0) or non-finite/bool rates are not
+        valid real geometric growth factors and must yield None."""
+        a = _equity_artifact("art_v1", _inputs(), recommendation="BUY", current_price=170.0)
+        b = _equity_artifact("art_v2", _inputs(), recommendation="BUY", current_price=170.0)
+        assert isinstance(a.assumptions.parameters, dict)
+        assert isinstance(b.assumptions.parameters, dict)
+        a.assumptions.parameters["revenue_growth_rates"] = [-1.5, -1.5]
+        b.assumptions.parameters["revenue_growth_rates"] = [float("nan"), 0.05]
+
+        delta = build_semantic_delta(a, b)
+        assert not any(it.key == "revenue_cagr" for it in delta.drivers)

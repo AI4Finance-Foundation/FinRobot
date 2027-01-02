@@ -40,12 +40,14 @@ never blocks a different provider from serving a real price.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import aiosqlite
 
@@ -99,6 +101,27 @@ CREATE TABLE IF NOT EXISTS {_QUOTES_TABLE} (
 )
 """
 _DROP_LEGACY_TABLE = "DROP TABLE IF EXISTS quotes_cache"
+_UPSERT_QUOTE = f"""
+INSERT INTO {_QUOTES_TABLE} (ticker, last_price, currency, fetched_at)
+VALUES (?, ?, ?, ?)
+ON CONFLICT(ticker) DO UPDATE SET
+    last_price = excluded.last_price,
+    currency = excluded.currency,
+    fetched_at = excluded.fetched_at
+"""
+# Pass the requested ticker list as a single JSON array bound parameter to
+# ``json_each(?)`` (built into SQLite core since 3.38; project requires
+# Python >= 3.11). This executes a single prepared PK-index lookup with 1 SQL
+# variable regardless of batch size — eliminating SQLITE_MAX_VARIABLE_NUMBER
+# failures (e.g. 999 on legacy builds) and avoiding multi-chunk round-trips.
+_SELECT_BY_TICKERS = (
+    f"SELECT q.ticker, q.last_price, q.currency, q.fetched_at "
+    f"FROM json_each(?) AS j "
+    f"JOIN {_QUOTES_TABLE} AS q ON q.ticker = j.value"
+)
+# Opportunistically sweep expired L1 entries once L1 grows past this threshold
+# so long-running sessions don't retain unbounded stale ticker state in RAM.
+_L1_SWEEP_THRESHOLD = 2048
 
 
 FetcherType = Callable[[list[str]], Awaitable[dict[str, "Quote | None"]]]
@@ -165,6 +188,25 @@ class QuoteCache:
             except (sqlite3.Error, OSError, RuntimeError):
                 logger.exception("QuoteCache stale-conn close failed (non-fatal)")
 
+    async def _select_l2_rows(
+        self,
+        conn: aiosqlite.Connection,
+        syms: list[str],
+    ) -> list[Any]:
+        """Fetch L2 rows for ``syms`` via a single ``json_each(?)`` PK join."""
+        async with conn.execute(_SELECT_BY_TICKERS, (json.dumps(syms),)) as cur:
+            return list(await cur.fetchall())
+
+    def _sweep_l1_expired_locked(self, now: float) -> None:
+        """Drop TTL-expired entries from ``self._l1`` (caller holds ``_l1_lock``)."""
+        l1 = self._l1
+        if len(l1) <= _L1_SWEEP_THRESHOLD:
+            return
+        ttl = self._ttl
+        expired = [k for k, (_, ts) in l1.items() if now - ts >= ttl]
+        for k in expired:
+            del l1[k]
+
     async def _fill_from_stale(self, missing: list[str], result: dict[str, Quote | None]) -> None:
         """Populate ``result`` from L2 rows ignoring TTL.
 
@@ -178,14 +220,8 @@ class QuoteCache:
             return
         try:
             conn = await self._conn_ready()
-            placeholders = ",".join("?" * len(missing))
-            async with conn.execute(
-                f"SELECT ticker, last_price, currency FROM {_QUOTES_TABLE} "
-                f"WHERE ticker IN ({placeholders})",
-                missing,
-            ) as cur:
-                stale_rows = await cur.fetchall()
-            for ticker, last_price, currency in stale_rows:
+            stale_rows = await self._select_l2_rows(conn, missing)
+            for ticker, last_price, currency, _fetched_at in stale_rows:
                 result[ticker] = Quote(price=last_price, currency=currency)
         except sqlite3.Error:
             logger.exception("QuoteCache stale read failed for %s — dropping conn", missing)
@@ -198,19 +234,22 @@ class QuoteCache:
         tickers: list[str],
         fetcher: FetcherType,
     ) -> dict[str, Quote | None]:
-        syms = [t.strip().upper() for t in tickers if t and t.strip()]
+        syms = list(dict.fromkeys(t.strip().upper() for t in tickers if t and t.strip()))
         if not syms:
             return {}
 
         now = time.time()
+        ttl = self._ttl
         result: dict[str, Quote | None] = {}
         missing: list[str] = []
 
         # L1
         async with self._l1_lock:
+            l1 = self._l1
+            l1_get = l1.get
             for sym in syms:
-                hit = self._l1.get(sym)
-                if hit is not None and now - hit[1] < self._ttl:
+                hit = l1_get(sym)
+                if hit is not None and now - hit[1] < ttl:
                     result[sym] = hit[0]
                 else:
                     missing.append(sym)
@@ -220,20 +259,18 @@ class QuoteCache:
         # origin fetcher as if L2 were cold. The whole landing page
         # depends on this cache; a dead conn must not become a 30-hour
         # 500 spree.
-        l2_fresh: dict[str, Quote | None] = {}
+        l2_fresh: dict[str, tuple[Quote | None, float]] = {}
         if missing:
             try:
                 conn = await self._conn_ready()
-                placeholders = ",".join("?" * len(missing))
-                async with conn.execute(
-                    f"SELECT ticker, last_price, currency, fetched_at FROM {_QUOTES_TABLE} "
-                    f"WHERE ticker IN ({placeholders})",
-                    missing,
-                ) as cur:
-                    rows = await cur.fetchall()
+                rows = await self._select_l2_rows(conn, missing)
                 for ticker, last_price, currency, fetched_at in rows:
-                    if now - float(fetched_at) < self._ttl:
-                        l2_fresh[ticker] = Quote(price=last_price, currency=currency)
+                    fetched_ts = float(fetched_at)
+                    if now - fetched_ts < ttl:
+                        l2_fresh[ticker] = (
+                            Quote(price=last_price, currency=currency),
+                            fetched_ts,
+                        )
             except sqlite3.Error:
                 logger.exception("QuoteCache L2 read failed for %s — dropping conn", missing)
                 await self._drop_conn()
@@ -241,9 +278,10 @@ class QuoteCache:
 
             if l2_fresh:
                 async with self._l1_lock:
-                    for ticker, price in l2_fresh.items():
-                        self._l1[ticker] = (price, now)
-                        result[ticker] = price
+                    self._sweep_l1_expired_locked(now)
+                    self._l1.update(l2_fresh)
+                for ticker, (quote, _) in l2_fresh.items():
+                    result[ticker] = quote
                 missing = [m for m in missing if m not in l2_fresh]
 
         # Cooldown gate: the upstream was rate-limited within the last
@@ -286,31 +324,32 @@ class QuoteCache:
                 await self._fill_from_stale(missing, result)
                 return result
 
+            resolved: list[tuple[str, Quote | None]] = [(sym, fetched.get(sym)) for sym in missing]
             # L2 write is best-effort. Same reasoning as the L2 read: a
             # broken conn must not poison L1 promotion or the response.
             try:
                 conn = await self._conn_ready()
-                for sym in missing:
-                    q = fetched.get(sym)
-                    await conn.execute(
-                        f"""
-                        INSERT INTO {_QUOTES_TABLE} (ticker, last_price, currency, fetched_at)
-                        VALUES (?, ?, ?, ?)
-                        ON CONFLICT(ticker) DO UPDATE SET
-                            last_price = excluded.last_price,
-                            currency = excluded.currency,
-                            fetched_at = excluded.fetched_at
-                        """,
-                        (sym, q.price if q else None, q.currency if q else None, now),
-                    )
+                await conn.executemany(
+                    _UPSERT_QUOTE,
+                    [
+                        (
+                            sym,
+                            q.price if q is not None else None,
+                            q.currency if q is not None else None,
+                            now,
+                        )
+                        for sym, q in resolved
+                    ],
+                )
                 await conn.commit()
             except sqlite3.Error:
                 logger.exception("QuoteCache L2 write failed for %s — dropping conn", missing)
                 await self._drop_conn()
             async with self._l1_lock:
-                for sym in missing:
-                    q = fetched.get(sym)
-                    self._l1[sym] = (q, now)
+                self._sweep_l1_expired_locked(now)
+                l1 = self._l1
+                for sym, q in resolved:
+                    l1[sym] = (q, now)
                     result[sym] = q
 
         return result
@@ -330,19 +369,22 @@ class QuoteCache:
         ``get_batch`` still refetches stale tickers and ``_fill_from_stale``
         still recovers the last known price.
         """
-        syms = [t.strip().upper() for t in tickers if t and t.strip()]
+        syms = list(dict.fromkeys(t.strip().upper() for t in tickers if t and t.strip()))
         if not syms:
             return {}
 
         now = time.time()
+        ttl = self._ttl
         result: dict[str, Quote | None] = {}
         missing: list[str] = []
 
         # L1 (fresh only) — read, never write.
         async with self._l1_lock:
+            l1 = self._l1
+            l1_get = l1.get
             for sym in syms:
-                hit = self._l1.get(sym)
-                if hit is not None and now - hit[1] < self._ttl:
+                hit = l1_get(sym)
+                if hit is not None and now - hit[1] < ttl:
                     result[sym] = hit[0]
                 else:
                     missing.append(sym)
@@ -352,15 +394,9 @@ class QuoteCache:
         if missing:
             try:
                 conn = await self._conn_ready()
-                placeholders = ",".join("?" * len(missing))
-                async with conn.execute(
-                    f"SELECT ticker, last_price, currency, fetched_at FROM {_QUOTES_TABLE} "
-                    f"WHERE ticker IN ({placeholders})",
-                    missing,
-                ) as cur:
-                    rows = await cur.fetchall()
+                rows = await self._select_l2_rows(conn, missing)
                 for ticker, last_price, currency, fetched_at in rows:
-                    if now - float(fetched_at) < self._ttl:
+                    if now - float(fetched_at) < ttl:
                         result[ticker] = Quote(price=last_price, currency=currency)
             except sqlite3.Error:
                 logger.exception("QuoteCache peek L2 read failed for %s — dropping conn", missing)

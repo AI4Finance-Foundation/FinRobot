@@ -147,3 +147,68 @@ class TestBM25Index:
         results = index.search("ebitda growth margin")
         assert len(results) >= 1
         assert results[0][0].chunk_index == 0
+
+    def test_empty_corpus_empty_query_and_non_positive_top_k(self):
+        assert BM25Index([]).search("revenue") == []
+        all_empty = [Chunk("", "s", 0, 0), Chunk("   ", "s", 1, 0)]
+        assert BM25Index(all_empty).search("revenue") == []
+
+        chunks = [
+            Chunk("alpha beta", "s", 0, 0),
+            Chunk("gamma delta", "s", 1, 0),
+            Chunk("epsilon zeta", "s", 2, 0),
+        ]
+        idx = BM25Index(chunks)
+        assert idx.search("") == []
+        assert idx.search("   ") == []
+        assert idx.search("alpha", top_k=0) == []
+        assert idx.search("alpha", top_k=-2) == []
+
+    def test_two_doc_zero_idf_and_negative_idf_corpus(self):
+        """With N=2 and df=1, IDF=log(1)=0 so all scores are 0 -> [];
+        with N=2 and df=2, epsilon-floored IDF is negative -> filtered out."""
+        c_uniq = [Chunk("alpha", "s", 0, 0), Chunk("beta", "s", 1, 0)]
+        assert BM25Index(c_uniq).search("alpha") == []
+
+        c_all_neg = [Chunk("common term", "s", 0, 0), Chunk("common term", "s", 1, 0)]
+        assert BM25Index(c_all_neg).search("common") == []
+
+    def test_duplicate_query_terms_and_tie_breaking_match_bm25okapi_oracle(self):
+        """Verify exact numerical & tie-breaking parity with rank_bm25.BM25Okapi."""
+        from rank_bm25 import BM25Okapi
+
+        chunks = [
+            Chunk("", "empty", 0, 0),
+            Chunk("revenue revenue revenue growth", "a", 1, 10),
+            Chunk("revenue growth margin", "b", 2, 20),
+            Chunk("revenue growth margin", "c", 3, 30),
+            Chunk("revenue growth margin", "d", 4, 40),
+            Chunk("revenue growth margin", "e", 5, 50),
+            Chunk("revenue growth margin", "f", 6, 60),
+            Chunk("ebitda operating cash flow leverage covenant", "g", 7, 70),
+        ]
+        tok = [c.text.lower().split() for c in chunks]
+        oracle = BM25Okapi(tok)
+        idx = BM25Index(chunks)
+
+        queries = [
+            "revenue",
+            "revenue revenue",
+            "REVENUE  revenue growth",
+            "revenue growth margin",
+            "ebitda covenant revenue revenue revenue revenue revenue revenue revenue revenue",
+            "nonexistent",
+        ]
+        for q in queries:
+            oracle_scores = oracle.get_scores(q.lower().split())
+            expected = [
+                (i, float(s))
+                for i, s in sorted(enumerate(oracle_scores), key=lambda x: x[1], reverse=True)
+                if s > 0
+            ]
+            for top_k in (1, 2, 3, 5, 10):
+                got = [(c.chunk_index, s) for c, s in idx.search(q, top_k=top_k)]
+                exp_slice = expected[:top_k]
+                assert [x[0] for x in got] == [x[0] for x in exp_slice], (q, top_k)
+                for (_, gs), (_, es) in zip(got, exp_slice):
+                    assert abs(gs - es) <= 1e-12

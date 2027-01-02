@@ -253,3 +253,19 @@ def test_large_100k_monte_carlo_peak_memory_bounded() -> None:
     # Output list[float] alone is ~3.3 MiB plus 1D float64 buffers (~20 MiB peak);
     # baseline materialized ~96 MiB of (N, T) arrays.
     assert peak_bytes < 35 * 1024 * 1024
+
+
+@pytest.mark.parametrize(
+    "param_name",
+    [
+        "revenue_growth_std",
+        "ebitda_margin_std",
+        "wacc_std",
+        "terminal_growth_std",
+    ],
+)
+@pytest.mark.parametrize("bad_value", [-0.02, -1e-9, float("nan")])
+def test_run_monte_carlo_rejects_negative_and_nan_stds(param_name: str, bad_value: float) -> None:
+    inputs = _make_inputs(5)
+    with pytest.raises(ValueError, match=rf"{param_name} must be non-negative"):
+        run_monte_carlo(inputs, 160.0, n_simulations=200, seed=42, **{param_name: bad_value})

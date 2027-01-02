@@ -221,6 +221,14 @@ def run_monte_carlo(
     """
     if n_simulations % 2:
         raise ValueError("n_simulations must be even for antithetic variates.")
+    for _name, _std in (
+        ("revenue_growth_std", revenue_growth_std),
+        ("ebitda_margin_std", ebitda_margin_std),
+        ("wacc_std", wacc_std),
+        ("terminal_growth_std", terminal_growth_std),
+    ):
+        if not (_std >= 0.0):
+            raise ValueError(f"{_name} must be non-negative, got {_std!r}")
 
     rng = np.random.default_rng(seed)
     n_years = len(inputs.revenue_growth_rates)

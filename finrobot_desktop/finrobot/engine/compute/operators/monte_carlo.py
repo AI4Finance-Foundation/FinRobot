@@ -7,9 +7,10 @@ This is deterministic code the LLM cannot replicate: it runs thousands of
 DCF valuations with statistically varied inputs and computes percentile
 statistics on the resulting price distribution.
 
-Performance: vectorized with NumPy — all N simulations computed as array
-operations (no Python for-loop over simulations). Typical 10K-sim run
-completes in ~10ms vs ~2s for the scalar loop it replaced.
+Performance: vectorized with NumPy using cache-tiled antithetic column
+recurrence, recursive discount factors, and algebraic FCF folding so no
+``(N, n_years)`` intermediate matrices are materialized beyond the initial
+growth draw.
 """
 
 from __future__ import annotations
@@ -43,6 +44,15 @@ class MonteCarloResult(BaseModel):
     n_valid: int = Field(description="Number of valid simulations (out of n_simulations)")
 
 
+# Tile width for the 1D column-by-column antithetic recurrence. Each float64
+# scratch vector is 4096 * 8 = 32 KiB (fits inside a typical 48 KiB L1d cache),
+# and all 7 active tile buffers (~224 KiB) stay well inside L2 while amortizing
+# loop overhead across ~13 tiles at N = 100,000.
+_DCF_TILE_SIZE = 4096
+_PCT_KEYS: tuple[int, ...] = (5, 10, 25, 50, 75, 90, 95)
+_PCT_LABELS: tuple[str, ...] = tuple(str(p) for p in _PCT_KEYS)
+
+
 def _bounded_perturb(base: float, noise: np.ndarray, floor: float) -> np.ndarray:
     """Apply Gaussian ``noise`` to ``base`` with a domain floor, preserving
     antithetic symmetry.
@@ -63,6 +73,44 @@ def _bounded_perturb(base: float, noise: np.ndarray, floor: float) -> np.ndarray
     """
     d = max(base - floor, 0.0)
     return np.clip(base + noise, base - d, base + d)
+
+
+def _bounded_perturb_antithetic(base: float, noise_half: np.ndarray, floor: float) -> np.ndarray:
+    """Antithetic counterpart of :func:`_bounded_perturb` operating directly on
+    the ``n_half`` draws without materializing concatenated mirror arrays."""
+    d = max(base - floor, 0.0)
+    lo = base - d
+    hi = base + d
+    n_half = len(noise_half)
+    out = np.empty(n_half * 2, dtype=np.float64)
+    pos = out[:n_half]
+    neg = out[n_half:]
+    np.add(base, noise_half, out=pos)
+    np.clip(pos, lo, hi, out=pos)
+    np.subtract(base, noise_half, out=neg)
+    np.clip(neg, lo, hi, out=neg)
+    return out
+
+
+def _sorted_percentiles(
+    sorted_prices: np.ndarray, pct_keys: tuple[int, ...] = _PCT_KEYS
+) -> dict[str, float]:
+    """Compute linear-interpolation percentiles in O(|keys|) from an already-sorted
+    1D float64 array without copying or partial sorting."""
+    m = len(sorted_prices)
+    scale = m - 1
+    out: dict[str, float] = {}
+    for p in pct_keys:
+        idx = (p / 100.0) * scale
+        lo = int(idx)
+        hi = lo + 1
+        if hi >= m:
+            out[str(p)] = round(float(sorted_prices[m - 1]), 2)
+        else:
+            frac = idx - lo
+            v_lo = float(sorted_prices[lo])
+            out[str(p)] = round(v_lo + frac * (float(sorted_prices[hi]) - v_lo), 2)
+    return out
 
 
 def _percentile_rank(sorted_prices: np.ndarray, x: float) -> float:
@@ -173,36 +221,43 @@ def run_monte_carlo(
     """
     if n_simulations % 2:
         raise ValueError("n_simulations must be even for antithetic variates.")
+    for _name, _std in (
+        ("revenue_growth_std", revenue_growth_std),
+        ("ebitda_margin_std", ebitda_margin_std),
+        ("wacc_std", wacc_std),
+        ("terminal_growth_std", terminal_growth_std),
+    ):
+        if not (_std >= 0.0):
+            raise ValueError(f"{_name} must be non-negative, got {_std!r}")
 
     rng = np.random.default_rng(seed)
-    n = n_simulations
     n_years = len(inputs.revenue_growth_rates)
-    base_growth = np.array(inputs.revenue_growth_rates)  # (n_years,)
+    base_growth = np.asarray(inputs.revenue_growth_rates, dtype=np.float64)
 
     # --- Antithetic variates: generate N/2 draws, mirror to get N total ---
     # For each noise vector Z, we also use -Z. The paired simulations are
     # negatively correlated (high-growth paired with low-growth), reducing
     # the variance of the mean estimator.
-    n_half = n // 2
+    n_half = n_simulations // 2
     n = n_half * 2  # ensure even count
 
-    # Revenue growth: (n_half, n_years) + antithetic
-    growth_noise_half = rng.normal(0, revenue_growth_std, size=(n_half, n_years))
-    growth_noise = np.concatenate([growth_noise_half, -growth_noise_half], axis=0)
-    sim_growth = base_growth[np.newaxis, :] + growth_noise  # (n, n_years)
+    # Revenue growth: (n_half, n_years) — only (N/2, T) array ever allocated,
+    # consumed in L1d/L2-sized tiles below and freed before post-processing.
+    growth_noise_half = rng.normal(0.0, revenue_growth_std, size=(n_half, n_years))
 
-    # Domain floors below are applied via _bounded_perturb (symmetric clip),
-    # never a one-sided np.maximum — see its docstring for the bias probe.
+    # Domain floors below are applied via _bounded_perturb_antithetic (symmetric
+    # clip), never a one-sided np.maximum — see _bounded_perturb's docstring.
+    scratch = np.empty(n_half, dtype=np.float64)
 
     # EBITDA margin: (n,) vector, domain floor 1%
-    margin_noise_half = rng.normal(0, ebitda_margin_std, size=n_half)
-    margin_noise = np.concatenate([margin_noise_half, -margin_noise_half])
-    sim_margin = _bounded_perturb(inputs.ebitda_margin, margin_noise, 0.01)
+    rng.standard_normal(out=scratch)
+    scratch *= ebitda_margin_std
+    sim_margin = _bounded_perturb_antithetic(inputs.ebitda_margin, scratch, 0.01)
 
     # Terminal growth rate: (n,) vector, domain floor 0.5%
-    tgr_noise_half = rng.normal(0, terminal_growth_std, size=n_half)
-    tgr_noise = np.concatenate([tgr_noise_half, -tgr_noise_half])
-    sim_tgr = _bounded_perturb(inputs.terminal_growth_rate, tgr_noise, 0.005)
+    rng.standard_normal(out=scratch)
+    scratch *= terminal_growth_std
+    sim_tgr = _bounded_perturb_antithetic(inputs.terminal_growth_rate, scratch, 0.005)
 
     # WACC via CAPM: perturb risk-free rate, ERP, beta → compute WACC vectorized.
     # Beta noise scales with the wacc_std knob like the other CAPM components
@@ -210,100 +265,183 @@ def run_monte_carlo(
     # A hardcoded 0.1 broke the "all stds=0 → degenerate point distribution"
     # invariant that the perturbation→0 equivalence test (MC == calculate_dcf)
     # relies on.
-    rfr_noise_half = rng.normal(0, wacc_std * 0.5, size=n_half)
-    erp_noise_half = rng.normal(0, wacc_std, size=n_half)
-    beta_noise_half = rng.normal(0, wacc_std * 10, size=n_half)
-    sim_rfr = _bounded_perturb(
-        inputs.risk_free_rate, np.concatenate([rfr_noise_half, -rfr_noise_half]), 0.005
-    )
-    sim_erp = _bounded_perturb(
-        inputs.equity_risk_premium, np.concatenate([erp_noise_half, -erp_noise_half]), 0.02
-    )
-    sim_beta = _bounded_perturb(
-        inputs.beta, np.concatenate([beta_noise_half, -beta_noise_half]), 0.3
-    )
+    rng.standard_normal(out=scratch)
+    scratch *= wacc_std * 0.5
+    sim_rfr = _bounded_perturb_antithetic(inputs.risk_free_rate, scratch, 0.005)
+
+    rng.standard_normal(out=scratch)
+    scratch *= wacc_std
+    sim_erp = _bounded_perturb_antithetic(inputs.equity_risk_premium, scratch, 0.02)
+
+    rng.standard_normal(out=scratch)
+    scratch *= wacc_std * 10.0
+    sim_beta = _bounded_perturb_antithetic(inputs.beta, scratch, 0.3)
+    del scratch
 
     # CAPM: CoE = rf + beta * ERP
     sim_coe = sim_rfr + sim_beta * sim_erp
-    equity_ratio = 1 - inputs.debt_ratio
-    after_tax_debt = inputs.cost_of_debt * (1 - inputs.tax_rate)
+    equity_ratio = 1.0 - inputs.debt_ratio
+    after_tax_debt = inputs.cost_of_debt * (1.0 - inputs.tax_rate)
     sim_wacc = equity_ratio * sim_coe + inputs.debt_ratio * after_tax_debt  # (n,)
 
     # Gordon Growth requires WACC > TGR — clamp per-path draws to the shared
     # forward-Gordon floor (calculate_dcf raises below it; sensitivity cells
     # render None; MC clamps because the violation here is a perturbation
     # tail, not the base input). Single authority: MIN_GORDON_SPREAD.
-    sim_tgr = np.minimum(sim_tgr, sim_wacc - MIN_GORDON_SPREAD)
+    np.minimum(sim_tgr, sim_wacc - MIN_GORDON_SPREAD, out=sim_tgr)
 
-    # --- Vectorized DCF projection ---
-    # Project revenue year by year: rev[t] = rev[t-1] * (1 + growth[t])
-    # cumulative_growth[i, t] = product(1 + growth[i, 0..t])
-    cumulative_growth = np.cumprod(1 + sim_growth, axis=1)  # (n, n_years)
-    sim_revenue = inputs.revenue_base * cumulative_growth  # (n, n_years)
-
-    # EBITDA = revenue * margin
-    sim_ebitda = sim_revenue * sim_margin[:, np.newaxis]  # (n, n_years)
-
-    # Standard FCF: EBIT(1-T) + D&A - CapEx - ΔNWC. da_pct_revenue is required
-    # on DCFInputs (mirrors dcf.project_cash_flows).
-    sim_da = sim_revenue * inputs.da_pct_revenue
-    sim_ebit = sim_ebitda - sim_da
-    sim_fcf = (
-        sim_ebit * (1 - inputs.tax_rate)
-        + sim_da
-        - sim_revenue * inputs.capex_pct_revenue
-        - sim_revenue * inputs.nwc_pct_revenue
+    # --- Algebraic FCF folding ---
+    # Standard FCF: EBIT(1-T) + D&A - CapEx - ΔNWC
+    #   = revenue * [(margin - da_pct) * (1 - T) + da_pct - capex_pct - nwc_pct]
+    # Because margin and all revenue percentages are time-invariant along a path,
+    # the bracketed scalar pulls out of every year's FCF calculation (eliminating
+    # 7 separate (N, n_years) intermediate arrays).
+    da_pct = inputs.da_pct_revenue
+    one_minus_tax = 1.0 - inputs.tax_rate
+    fcf_factor = (
+        (sim_margin - da_pct) * one_minus_tax
+        + da_pct
+        - inputs.capex_pct_revenue
+        - inputs.nwc_pct_revenue
     )
 
-    # --- Discount factors: 1 / (1 + wacc)^t for t = 1..n_years ---
-    # Mid-year convention: discount at (t - 0.5) instead of t, consistent
-    # with calculate_dcf(mid_year=True).
-    offset = 0.5 if mid_year else 0.0
-    periods = np.arange(1, n_years + 1, dtype=np.float64) - offset  # (n_years,)
-    # (n, n_years) = (n,1)^(1, n_years)
-    discount_factors = 1.0 / (1 + sim_wacc[:, np.newaxis]) ** periods[np.newaxis, :]
+    # --- Cache-tiled 1D revenue & recursive-discount accumulation ---
+    # Discount factor at period (t + 1 - offset) = inv_wacc ** (t + 1 - offset)
+    # computed by recurrence (disc *= inv_wacc) instead of N * n_years pow() calls.
+    rev_base = inputs.revenue_base
+    inv_wacc = 1.0 / (1.0 + sim_wacc)
+    sqrt_inv_wacc = np.sqrt(inv_wacc) if mid_year else None
 
-    # PV of projected FCFs
-    pv_fcf_total = np.sum(sim_fcf * discount_factors, axis=1)  # (n,)
+    fcf_pos = fcf_factor[:n_half]
+    fcf_neg = fcf_factor[n_half:]
+    inv_pos = inv_wacc[:n_half]
+    inv_neg = inv_wacc[n_half:]
+    sqrt_pos = sqrt_inv_wacc[:n_half] if sqrt_inv_wacc is not None else None
+    sqrt_neg = sqrt_inv_wacc[n_half:] if sqrt_inv_wacc is not None else None
+
+    pv_fcf_total = np.empty(n, dtype=np.float64)
+    terminal_rev = np.empty(n, dtype=np.float64)
+    pv_term_disc = np.empty(n, dtype=np.float64)
+
+    tile = min(_DCF_TILE_SIZE, n_half)
+    r_p = np.empty(tile, dtype=np.float64)
+    r_n = np.empty(tile, dtype=np.float64)
+    acc_p = np.empty(tile, dtype=np.float64)
+    acc_n = np.empty(tile, dtype=np.float64)
+    dv_p = np.empty(tile, dtype=np.float64)
+    dv_n = np.empty(tile, dtype=np.float64)
+    tmp = np.empty(tile, dtype=np.float64)
+
+    for start in range(0, n_half, tile):
+        end = min(start + tile, n_half)
+        k = end - start
+        g_pos = growth_noise_half[start:end]
+        rp = r_p[:k]
+        rn = r_n[:k]
+        ap = acc_p[:k]
+        an = acc_n[:k]
+        dp = dv_p[:k]
+        dn = dv_n[:k]
+        tv = tmp[:k]
+
+        ip = inv_pos[start:end]
+        ineg = inv_neg[start:end]
+        if sqrt_pos is not None and sqrt_neg is not None:
+            dp[:] = sqrt_pos[start:end]
+            dn[:] = sqrt_neg[start:end]
+        else:
+            dp[:] = ip
+            dn[:] = ineg
+
+        # Year 0
+        np.add(base_growth[0], g_pos[:, 0], out=tv)
+        tv += 1.0
+        np.multiply(rev_base, tv, out=rp)
+
+        np.subtract(base_growth[0], g_pos[:, 0], out=tv)
+        tv += 1.0
+        np.multiply(rev_base, tv, out=rn)
+
+        np.multiply(rp, dp, out=ap)
+        np.multiply(rn, dn, out=an)
+
+        # Years 1..n_years-1
+        for t in range(1, n_years):
+            dp *= ip
+            dn *= ineg
+            gt = g_pos[:, t]
+
+            np.add(base_growth[t], gt, out=tv)
+            tv += 1.0
+            rp *= tv
+            np.multiply(rp, dp, out=tv)
+            ap += tv
+
+            np.subtract(base_growth[t], gt, out=tv)
+            tv += 1.0
+            rn *= tv
+            np.multiply(rn, dn, out=tv)
+            an += tv
+
+        ap *= fcf_pos[start:end]
+        an *= fcf_neg[start:end]
+        pv_fcf_total[start:end] = ap
+        pv_fcf_total[start + n_half : end + n_half] = an
+        terminal_rev[start:end] = rp
+        terminal_rev[start + n_half : end + n_half] = rn
+        pv_term_disc[start:end] = dp
+        pv_term_disc[start + n_half : end + n_half] = dn
+
+    del (
+        growth_noise_half,
+        fcf_factor,
+        fcf_pos,
+        fcf_neg,
+        inv_wacc,
+        inv_pos,
+        inv_neg,
+        sqrt_inv_wacc,
+        sqrt_pos,
+        sqrt_neg,
+        r_p,
+        r_n,
+        acc_p,
+        acc_n,
+        dv_p,
+        dv_n,
+        tmp,
+    )
 
     # Terminal value (Gordon Growth Model) on the STEADY-STATE FCF — the same
     # normalization as dcf._terminal_fcf, vectorized per path: maintenance
     # anchor = min(da_pct, capex_pct) so acquisition-intangible amortization
     # (AMD/Xilinx: GAAP D&A 12.3% vs real capex 2.5%) can't masquerade as
     # perpetual reinvestment, and terminal ΔNWC uses the growth-scaled seed
-    # when available. Capitalizing the last explicit-year FCF instead (which
-    # carries the full growth-phase capex) pinned the whole distribution ~26%
-    # low for capex-heavy growers and contradicted the deterministic DCF
-    # chapter of the same report. Guarded by the perturbation→0 equivalence
-    # test (MC percentiles == calculate_dcf.implied_price).
-    terminal_anchor = min(inputs.da_pct_revenue, inputs.capex_pct_revenue)
+    # when available. After the recurrence loop above, pv_term_disc already
+    # equals 1 / (1 + wacc) ** (n_years - offset) for both mid-year conventions.
+    terminal_anchor = min(da_pct, inputs.capex_pct_revenue)
     terminal_nwc_pct = (
         inputs.terminal_nwc_pct_revenue
         if inputs.terminal_nwc_pct_revenue is not None
         else inputs.nwc_pct_revenue
     )
-    terminal_rev = sim_revenue[:, -1]  # (n,)
-    terminal_da = terminal_rev * terminal_anchor
-    terminal_ebit = terminal_rev * sim_margin - terminal_da
-    terminal_capex = terminal_da * (1 + sim_tgr)
-    terminal_fcf = (
-        terminal_ebit * (1 - inputs.tax_rate)
-        + terminal_da
-        - terminal_capex
-        - terminal_rev * terminal_nwc_pct
-    )  # (n,)
-    terminal_value = terminal_fcf * (1 + sim_tgr) / (sim_wacc - sim_tgr)  # (n,)
-    pv_terminal = terminal_value / (1 + sim_wacc) ** (n_years - offset)  # (n,)
+    terminal_fcf = terminal_rev * (
+        (sim_margin - terminal_anchor) * one_minus_tax
+        - terminal_anchor * sim_tgr
+        - terminal_nwc_pct
+    )
 
-    # Enterprise value → equity value → implied price
-    enterprise_value = pv_fcf_total + pv_terminal
-    equity_value = enterprise_value - inputs.net_debt
-    implied_prices = equity_value / inputs.shares_outstanding  # (n,)
+    # Enterprise value → equity value → implied price (in-place on pv_term_disc)
+    pv_term_disc *= terminal_fcf * (1.0 + sim_tgr) / (sim_wacc - sim_tgr)
+    pv_term_disc += pv_fcf_total
+    pv_term_disc -= inputs.net_debt
+    pv_term_disc /= inputs.shares_outstanding
+    implied_prices = pv_term_disc
 
     # A non-positive steady-state terminal FCF capitalizes a trough into a
     # perpetual negative value — calculate_dcf raises for it (BUG-074); the
     # vectorized analogue drops those paths so they count as invalid sims.
-    implied_prices = np.where(terminal_fcf > 0, implied_prices, -np.inf)
+    implied_prices[~(terminal_fcf > 0.0)] = -np.inf
 
     # --- Filter valid prices (IQR-based outlier removal) ---
     # Step 1: keep only positive prices. The threshold matches the 2-decimal
@@ -320,12 +458,14 @@ def run_monte_carlo(
 
     # Step 2: IQR-based outlier fence (Tukey's far fence, 3×IQR).
     # Removes extreme tails caused by near-zero WACC-TGR spreads while
-    # preserving the realistic spread of the distribution.
-    q1 = float(np.percentile(positive_prices, 25))
-    q3 = float(np.percentile(positive_prices, 75))
+    # preserving the realistic spread of the distribution. positive_prices is a
+    # fresh copy so overwrite_input=True avoids a duplicate partition buffer.
+    q1_val, q3_val = np.percentile(positive_prices, (25, 75), overwrite_input=True)
+    q1 = float(q1_val)
+    q3 = float(q3_val)
     iqr = q3 - q1
-    lower_fence = q1 - 3 * iqr
-    upper_fence = q3 + 3 * iqr
+    lower_fence = q1 - 3.0 * iqr
+    upper_fence = q3 + 3.0 * iqr
     valid_mask = positive_mask & (implied_prices >= lower_fence) & (implied_prices <= upper_fence)
     valid_prices = implied_prices[valid_mask]
 
@@ -337,12 +477,11 @@ def run_monte_carlo(
         )
 
     valid_prices.sort()
-    prices_list = [round(float(p), 2) for p in valid_prices]
+    rounded_prices = np.round(valid_prices, 2)
+    prices_list: list[float] = rounded_prices.tolist()
 
-    # --- Statistics (NumPy percentile/mean/std) ---
-    pct_keys = [5, 10, 25, 50, 75, 90, 95]
-    pct_values = np.percentile(valid_prices, pct_keys)
-    percentiles = {str(p): round(float(v), 2) for p, v in zip(pct_keys, pct_values)}
+    # --- Statistics (direct sorted percentiles, NumPy mean/std/histogram) ---
+    percentiles = _sorted_percentiles(valid_prices)
 
     mean_price = float(np.mean(valid_prices))
     std_price = float(np.std(valid_prices, ddof=1)) if len(valid_prices) > 1 else 0.0
@@ -352,7 +491,7 @@ def run_monte_carlo(
 
     # Current price percentile — midpoint tie convention, compared at the
     # 2-decimal precision the result contract publishes (see _percentile_rank).
-    current_pct = _percentile_rank(np.round(valid_prices, 2), round(current_price, 2))
+    current_pct = _percentile_rank(rounded_prices, round(current_price, 2))
 
     return MonteCarloResult(
         implied_prices=prices_list,

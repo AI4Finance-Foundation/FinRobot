@@ -10,10 +10,13 @@ What this code does that raw LLM cannot:
 
 from __future__ import annotations
 
+import math
 import re
-from datetime import datetime, timezone
-from urllib.parse import urlparse
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
+from itertools import chain
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 from finrobot.engine.compute.coordinators.news import NewsItem
 from finrobot.engine.models.financial import CatalystEvent
@@ -353,6 +356,9 @@ _TITLE_STOPWORDS: frozenset[str] = frozenset(
 )
 
 
+_TITLE_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
 def _title_tokens(title: str) -> frozenset[str]:
     """Lowercased alphanumeric token set of a headline, minus stopwords.
 
@@ -360,18 +366,15 @@ def _title_tokens(title: str) -> frozenset[str]:
     ORDER and repetition don't matter for "do these two headlines describe the
     same event". Returns frozenset for cheap hashing/reuse.
     """
-    raw = re.findall(r"[a-z0-9]+", title.lower())
-    return frozenset(t for t in raw if t and t not in _TITLE_STOPWORDS)
+    return frozenset(_TITLE_TOKEN_RE.findall(title.lower())) - _TITLE_STOPWORDS
 
 
 def _jaccard(a: frozenset[str], b: frozenset[str]) -> float:
     """Jaccard similarity |a∩b| / |a∪b|; 0.0 when both are empty."""
     if not a and not b:
         return 0.0
-    union = a | b
-    if not union:
-        return 0.0
-    return len(a & b) / len(union)
+    inter = len(a & b)
+    return inter / (len(a) + len(b) - inter)
 
 
 def _url_domain(url: str | None) -> str | None:
@@ -383,8 +386,30 @@ def _url_domain(url: str | None) -> str | None:
     """
     if not url:
         return None
+    if (
+        url.startswith(("http://", "https://"))
+        and "[" not in url
+        and "\n" not in url
+        and "\r" not in url
+        and "\t" not in url
+    ):
+        start = url.find("://") + 3
+        end = len(url)
+        p = url.find("/", start)
+        if p != -1 and p < end:
+            end = p
+        p = url.find("?", start)
+        if p != -1 and p < end:
+            end = p
+        p = url.find("#", start)
+        if p != -1 and p < end:
+            end = p
+        if end > start:
+            host = url[start:end]
+            return host if host.islower() else host.lower()
+        return None
     try:
-        host = urlparse(url).netloc.lower()
+        host = urlsplit(url).netloc.lower()
     except ValueError:
         return None
     return host or None
@@ -403,7 +428,7 @@ def _within_window(a: datetime | None, b: datetime | None) -> bool:
         a = a.replace(tzinfo=timezone.utc)
     if b.tzinfo is None:
         b = b.replace(tzinfo=timezone.utc)
-    return abs((a - b).days) <= _DEDUP_WINDOW_DAYS
+    return abs(a - b).days <= _DEDUP_WINDOW_DAYS
 
 
 def _same_day(a: datetime | None, b: datetime | None) -> bool:
@@ -505,6 +530,34 @@ _EVENT_TYPE_KEYWORD_BUCKETS: dict[str, tuple[str, ...]] = {
 }
 
 
+def _factor_bucket_regex(phrases: tuple[str, ...]) -> re.Pattern[str]:
+    """Compile an exact substring alternation grouped by shared prefix."""
+    by_first: dict[str, list[str]] = defaultdict(list)
+    for phrase in sorted(phrases, key=len, reverse=True):
+        by_first[phrase[0]].append(phrase)
+    parts: list[str] = []
+    for group in by_first.values():
+        if len(group) == 1:
+            parts.append(re.escape(group[0]))
+        else:
+            pref = 1
+            while all(len(g) > pref for g in group) and len({g[pref] for g in group}) == 1:
+                pref += 1
+            common = group[0][:pref]
+            rest = [re.escape(g[pref:]) for g in group]
+            parts.append(re.escape(common) + "(?:" + "|".join(rest) + ")")
+    return re.compile("|".join(parts))
+
+
+_ANY_EVENT_BUCKET_RE: re.Pattern[str] = _factor_bucket_regex(
+    tuple(p for phrases in _EVENT_TYPE_KEYWORD_BUCKETS.values() for p in phrases)
+)
+_EVENT_BUCKET_REGEXES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (bucket, _factor_bucket_regex(phrases))
+    for bucket, phrases in _EVENT_TYPE_KEYWORD_BUCKETS.items()
+)
+
+
 def _event_type_bucket(title: str) -> str | None:
     """Bucket name if `title` contains one of its keyword phrases, else None.
 
@@ -514,8 +567,10 @@ def _event_type_bucket(title: str) -> str | None:
     two of these unambiguous action-word sets).
     """
     lowered = title.lower()
-    for bucket, phrases in _EVENT_TYPE_KEYWORD_BUCKETS.items():
-        if any(phrase in lowered for phrase in phrases):
+    if _ANY_EVENT_BUCKET_RE.search(lowered) is None:
+        return None
+    for bucket, rx in _EVENT_BUCKET_REGEXES:
+        if rx.search(lowered) is not None:
             return bucket
     return None
 
@@ -558,6 +613,11 @@ _GENERIC_ENTITY_WORDS: frozenset[str] = frozenset(
 )
 
 
+# Single ASCII letters are excluded by the len(w) >= 2 filter on _ENTITY_WORD_RE matches.
+_SINGLE_ASCII_LETTERS: frozenset[str] = frozenset("abcdefghijklmnopqrstuvwxyz")
+_ENTITY_STOPWORDS: frozenset[str] = _TITLE_STOPWORDS | _GENERIC_ENTITY_WORDS | _SINGLE_ASCII_LETTERS
+
+
 def _headline_entities(title: str) -> frozenset[str]:
     """Coarse proper-noun candidate set: individual Title-Case words, minus
     generic sentence-starter stopwords (reuses _TITLE_STOPWORDS), generic
@@ -579,13 +639,7 @@ def _headline_entities(title: str) -> frozenset[str]:
     imprecision here can only affect pairs that already share a
     legal/layoffs/M&A/leadership keyword bucket.
     """
-    return frozenset(
-        w.lower()
-        for w in _ENTITY_WORD_RE.findall(title)
-        if len(w) >= 2
-        and w.lower() not in _TITLE_STOPWORDS
-        and w.lower() not in _GENERIC_ENTITY_WORDS
-    )
+    return frozenset(map(str.lower, _ENTITY_WORD_RE.findall(title))) - _ENTITY_STOPWORDS
 
 
 def _strip_dominant_entities(entity_sets: list[frozenset[str]]) -> list[frozenset[str]]:
@@ -598,12 +652,11 @@ def _strip_dominant_entities(entity_sets: list[frozenset[str]]) -> list[frozense
     prevents "both headlines mention Microsoft" from masquerading as a shared
     subject entity.
     """
-    counts: dict[str, int] = {}
-    for entities in entity_sets:
-        for token in entities:
-            counts[token] = counts.get(token, 0) + 1
     total = len(entity_sets)
-    dominant = {tok for tok, n in counts.items() if total > 0 and n * 2 > total}
+    if total == 0:
+        return entity_sets
+    counts: Counter[str] = Counter(chain.from_iterable(entity_sets))
+    dominant = {tok for tok, n in counts.items() if n * 2 > total}
     if not dominant:
         return entity_sets
     return [entities - dominant for entities in entity_sets]
@@ -805,6 +858,44 @@ def _disagreement_note(members: list[CatalystEvent]) -> str | None:
     return " ".join(parts) if parts else None
 
 
+_PREFIX_TABLE_MAX_LEN = 128
+
+
+def _build_prefix_len_table(tau: float, max_len: int = _PREFIX_TABLE_MAX_LEN) -> tuple[int, ...]:
+    """Precompute exact prefix-filter lengths for token counts ``0..max_len``.
+
+    For any two sets A, B with ``|A| = la``, achieving ``|A ∩ B| / |A ∪ B| >= tau``
+    requires ``|A ∩ B| >= min_ov`` where ``min_ov`` is the smallest integer with
+    ``min_ov / la >= tau`` (because ``|A ∪ B| >= |A| = la``). By the pigeonhole
+    principle, at least one shared token must appear in the first
+    ``la - min_ov + 1`` tokens of A under any global token ordering.
+    """
+    tbl = [0] * (max_len + 1)
+    for la in range(1, max_len + 1):
+        min_ov = math.ceil(tau * la)
+        while min_ov > 1 and (min_ov - 1) / la >= tau:
+            min_ov -= 1
+        while min_ov <= la and min_ov / la < tau:
+            min_ov += 1
+        tbl[la] = (la - min_ov + 1) if min_ov <= la else 0
+    return tuple(tbl)
+
+
+_DEFAULT_JACCARD_TAU: float = _DEDUP_JACCARD_MIN
+_DEFAULT_PREFIX_LEN_TABLE: tuple[int, ...] = _build_prefix_len_table(_DEFAULT_JACCARD_TAU)
+
+
+def _jaccard_prefix_len(la: int, tau: float) -> int:
+    """Exact prefix length for a token set of size ``la`` at threshold ``tau``."""
+    if la <= 0:
+        return 0
+    if tau == _DEFAULT_JACCARD_TAU and la <= _PREFIX_TABLE_MAX_LEN:
+        return _DEFAULT_PREFIX_LEN_TABLE[la]
+    if tau > 1.0:
+        return 0
+    return _build_prefix_len_table(tau, la)[la]
+
+
 def cluster_near_duplicates(events: list[CatalystEvent]) -> list[CatalystEvent]:
     """Collapse near-duplicate catalyst events into one representative each.
 
@@ -840,14 +931,54 @@ def cluster_near_duplicates(events: list[CatalystEvent]) -> list[CatalystEvent]:
         # meaningful (== sources merged) rather than whatever the input carried.
         return [e.model_copy(update={"source_count": 1}) for e in events]
 
+    # Single-pass feature extraction: compute entities across all events (the
+    # basket-wide strict-majority strip depends on every input event), and
+    # extract Jaccard/domain/bucket signals once per dated event.
+    ent_findall = _ENTITY_WORD_RE.findall
+    tok_findall = _TITLE_TOKEN_RE.findall
+    any_bkt_search = _ANY_EVENT_BUCKET_RE.search
+    bkt_rxs = _EVENT_BUCKET_REGEXES
+    tok_stop = _TITLE_STOPWORDS
+    ent_stop = _ENTITY_STOPWORDS
+    utc = timezone.utc
+
+    raw_entities: list[frozenset[str]] = [frozenset()] * n
+    pub_utcs: list[datetime | None] = [None] * n
+    domains: list[str | None] = [None] * n
+    buckets: list[str | None] = [None] * n
+    raw_tok_sets: list[set[str] | None] = [None] * n
+    dated_indices: list[int] = []
+
+    for i, e in enumerate(events):
+        headline = e.headline
+        raw_entities[i] = frozenset(map(str.lower, ent_findall(headline))) - ent_stop
+        pub = e.published
+        if pub is None:
+            continue
+        lowered = headline.lower()
+        pub_utcs[i] = pub.replace(tzinfo=utc) if pub.tzinfo is None else pub.astimezone(utc)
+        dated_indices.append(i)
+        domains[i] = _url_domain(e.url)
+        if any_bkt_search(lowered) is not None:
+            for bucket_name, rx in bkt_rxs:
+                if rx.search(lowered) is not None:
+                    buckets[i] = bucket_name
+                    break
+        raw_tok_sets[i] = set(tok_findall(lowered)).difference(tok_stop)
+
     # Precompute the cross-media entity-fingerprint signal once (BACKLOG A5.1):
     # the company's own name is stripped basket-wide (see
     # _strip_dominant_entities) so it never masquerades as a shared subject
     # entity between two otherwise-unrelated headlines.
-    entity_sets = _strip_dominant_entities([_headline_entities(e.headline) for e in events])
+    entity_sets = _strip_dominant_entities(raw_entities)
 
-    # Union-find over event indices; single-linkage clustering.
+    window_days = _DEDUP_WINDOW_DAYS
+    if len(dated_indices) <= 1 or window_days < 0:
+        return [e.model_copy(update={"source_count": 1}) for e in events]
+
+    # Union-find over event indices; single-linkage clustering with union by rank.
     parent = list(range(n))
+    rank = [0] * n
 
     def find(x: int) -> int:
         while parent[x] != x:
@@ -858,14 +989,177 @@ def cluster_near_duplicates(events: list[CatalystEvent]) -> list[CatalystEvent]:
     def union(x: int, y: int) -> None:
         rx, ry = find(x), find(y)
         if rx != ry:
+            if rank[rx] < rank[ry]:
+                rx, ry = ry, rx
             parent[ry] = rx
+            if rank[rx] == rank[ry]:
+                rank[rx] += 1
 
-    for i in range(n):
-        for j in range(i + 1, n):
-            if find(i) != find(j) and _is_near_duplicate(
-                events[i], events[j], entity_sets[i], entity_sets[j]
-            ):
-                union(i, j)
+    by_category: dict[str, list[int]] = defaultdict(list)
+    for idx in dated_indices:
+        by_category[events[idx].category].append(idx)
+
+    # ``abs((a - b).days) <= window_days`` holds iff ``abs(a - b) < timedelta(days=window_days + 1)``.
+    window_delta = timedelta(days=window_days + 1)
+    tau = _DEDUP_JACCARD_MIN
+
+    for cat_indices in by_category.values():
+        if len(cat_indices) <= 1:
+            continue
+
+        # Signal A: same non-None URL domain + same UTC calendar day -> O(N).
+        dom_day: dict[tuple[str, Any], int] = {}
+        for idx in cat_indices:
+            dom = domains[idx]
+            if dom is not None:
+                ts_idx = pub_utcs[idx]
+                assert ts_idx is not None
+                key = (dom, ts_idx.date())
+                first = dom_day.get(key)
+                if first is None:
+                    dom_day[key] = idx
+                else:
+                    union(first, idx)
+
+        # Sort once by UTC timestamp for exact sliding-window sweeps on Signals B & C.
+        cat_indices.sort(key=lambda idx: pub_utcs[idx])  # type: ignore[arg-type,return-value]
+
+        # Signal B: same event-type bucket + shared non-dominant subject entity within window.
+        by_bucket: dict[str, list[int]] = defaultdict(list)
+        for idx in cat_indices:
+            bkt = buckets[idx]
+            if bkt is not None and entity_sets[idx]:
+                by_bucket[bkt].append(idx)
+        for bkt_indices in by_bucket.values():
+            if len(bkt_indices) <= 1:
+                continue
+            tok_last: dict[str, int] = {}
+            for idx in bkt_indices:
+                ts_i = pub_utcs[idx]
+                assert ts_i is not None
+                for ent in entity_sets[idx]:
+                    prev = tok_last.get(ent)
+                    if prev is not None:
+                        ts_prev = pub_utcs[prev]
+                        assert ts_prev is not None
+                        if ts_i - ts_prev < window_delta:
+                            union(prev, idx)
+                    tok_last[ent] = idx
+
+        # Signal C: title-token Jaccard >= tau within sliding time window.
+        if tau <= 0.0:
+            for pos in range(1, len(cat_indices)):
+                prev_idx = cat_indices[pos - 1]
+                cur_idx = cat_indices[pos]
+                ts_prev = pub_utcs[prev_idx]
+                ts_cur = pub_utcs[cur_idx]
+                assert ts_prev is not None and ts_cur is not None
+                if ts_cur - ts_prev < window_delta:
+                    union(prev_idx, cur_idx)
+            continue
+        if tau > 1.0:
+            continue
+
+        toks_in_cat = [ts for idx in cat_indices if (ts := raw_tok_sets[idx])]
+        if len(toks_in_cat) <= 1:
+            continue
+
+        # Order tokens by ascending in-category document frequency (rarest first)
+        # via C Counter.most_common(); tokens with df == 1 can never overlap
+        # another event and occupy the earliest prefix slots for free.
+        df: Counter[str] = Counter(chain.from_iterable(toks_in_cat))
+        mc = df.most_common()
+        cutoff = len(mc)
+        while cutoff > 0 and mc[cutoff - 1][1] < 2:
+            cutoff -= 1
+        if cutoff == 0:
+            continue
+        shared_vocab = mc[:cutoff]
+        shared_vocab.reverse()
+        tok_to_id = {tok: tid for tid, (tok, _) in enumerate(shared_vocab)}
+
+        j_orig: list[int] = []
+        j_ts: list[datetime] = []
+        j_tup: list[tuple[int, ...]] = []
+        j_fset: list[frozenset[int]] = []
+        j_len: list[int] = []
+        j_slen: list[int] = []
+        j_plen: list[int] = []
+
+        for idx in cat_indices:
+            ts_set = raw_tok_sets[idx]
+            if not ts_set:
+                continue
+            la = len(ts_set)
+            plen_total = _jaccard_prefix_len(la, tau)
+            if plen_total <= 0:
+                continue
+            shared_ids = [tok_to_id[t] for t in ts_set if t in tok_to_id]
+            rem_plen = plen_total - (la - len(shared_ids))
+            if rem_plen <= 0:
+                # All prefix tokens are unique (df == 1) -> cannot reach Jaccard >= tau.
+                continue
+            shared_ids.sort()
+            ts_idx = pub_utcs[idx]
+            assert ts_idx is not None
+            j_orig.append(idx)
+            j_ts.append(ts_idx)
+            j_tup.append(tuple(shared_ids))
+            j_fset.append(frozenset(shared_ids))
+            j_len.append(la)
+            j_slen.append(len(shared_ids))
+            j_plen.append(rem_plen)
+
+        m_j = len(j_orig)
+        if m_j <= 1:
+            continue
+
+        postings: dict[int, list[int]] = {}
+        heads: dict[int, int] = {}
+        left = 0
+        for qi in range(m_j):
+            ts_q = j_ts[qi]
+            while ts_q - j_ts[left] >= window_delta:
+                l_tup = j_tup[left]
+                for pos in range(j_plen[left]):
+                    tid = l_tup[pos]
+                    h = heads[tid] + 1
+                    if h >= len(postings[tid]):
+                        del postings[tid]
+                        del heads[tid]
+                    else:
+                        heads[tid] = h
+                left += 1
+
+            q_orig = j_orig[qi]
+            q_tup = j_tup[qi]
+            q_fset = j_fset[qi]
+            q_len = j_len[qi]
+            q_slen = j_slen[qi]
+            q_plen = j_plen[qi]
+
+            for pos in range(q_plen):
+                tid = q_tup[pos]
+                plist = postings.get(tid)
+                if plist is not None:
+                    h = heads[tid]
+                    ub_q = q_slen - pos
+                    for k in range(h, len(plist)):
+                        ci = plist[k]
+                        cand_orig = j_orig[ci]
+                        if find(q_orig) == find(cand_orig):
+                            continue
+                        c_len = j_len[ci]
+                        ub = c_len if c_len < ub_q else ub_q
+                        if ub / (q_len + c_len - ub) < tau:
+                            continue
+                        inter = len(q_fset & j_fset[ci])
+                        if inter / (q_len + c_len - inter) >= tau:
+                            union(q_orig, cand_orig)
+                    plist.append(qi)
+                else:
+                    postings[tid] = [qi]
+                    heads[tid] = 0
 
     # Group indices by root, preserving first-seen order of each cluster.
     clusters: dict[int, list[int]] = {}

@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import math
 import re
+from bisect import bisect_left, bisect_right
 from typing import Any, Iterable
 
 from pydantic import BaseModel, Field
@@ -147,19 +148,109 @@ def collect_numeric_leaves(payload: Any) -> set[float]:
     """
     leaves: set[float] = set()
     stack: list[Any] = [payload]
+    isfinite = math.isfinite
+    add = leaves.add
+    extend = stack.extend
+    pop = stack.pop
     while stack:
-        node = stack.pop()
-        if isinstance(node, bool):
+        node = pop()
+        node_type = type(node)
+        if node_type is float:
+            if isfinite(node):
+                add(node)
+        elif node_type is int:
+            add(float(node))
+        elif node_type is dict:
+            extend(node.values())
+        elif node_type is list or node_type is tuple:
+            extend(node)
+        elif node_type is bool or node_type is str or node is None:
             continue
-        if isinstance(node, (int, float)):
-            value = float(node)
-            if math.isfinite(value):
-                leaves.add(value)
-        elif isinstance(node, dict):
-            stack.extend(node.values())
-        elif isinstance(node, (list, tuple)):
-            stack.extend(node)
+        elif not isinstance(node, bool):
+            if isinstance(node, (int, float)):
+                value = float(node)
+                if isfinite(value):
+                    add(value)
+            elif isinstance(node, dict):
+                extend(node.values())
+            elif isinstance(node, (list, tuple)):
+                extend(node)
     return leaves
+
+
+def _nearest_gap_sorted(
+    value: float,
+    leaves: list[float],
+    lo0: int,
+    hi0: int,
+    tolerance: float,
+) -> float:
+    """Exact minimum of ``|value - leaf| / max(|leaf|, _ABS_EPSILON)`` over sorted ``leaves``.
+
+    ``g(v, l) = |v - l| / max(|l|, eps)`` is piecewise monotonic on each of the
+    three regions separated by ``±eps``:
+      - ``(-inf, -eps)``: for ``v >= 0``, ``g(v, l) = (v - l) / (-l)`` increases
+        with ``l`` so its minimum is ``leaves[0]`` (when ``leaves[0] < -eps``).
+      - ``[-eps, eps]``: ``g(v, l) = |v - l| / eps`` decreases toward ``v``; the
+        closest leaf in this band from the ``±eps`` side is ``leaves[hi0 - 1]``
+        (for ``v >= 0``) or ``leaves[lo0]`` (for ``v < 0``).
+      - ``(eps, +inf)``: symmetric to ``(-inf, -eps)``; for ``v < 0``, the
+        minimum is ``leaves[-1]`` (when ``leaves[-1] > eps``).
+
+    Within the active regions adjacent to ``v``, ``leaves[i]`` (first ``>= v``)
+    and ``leaves[i - 1]`` (last ``< v``) bracket ``v`` directly. Checking at
+    most these 4 candidates yields the exact global minimum in ``O(log |L|)``.
+    When ``tolerance >= 0``, any candidate within ``tolerance`` returns early
+    because callers only classify ``gap <= tolerance`` as matched.
+    """
+    eps = _ABS_EPSILON
+    k = len(leaves)
+    i = bisect_left(leaves, value)
+    best = math.inf
+
+    if i < k:
+        leaf = leaves[i]
+        d = abs(value - leaf) / (-leaf if leaf < -eps else (leaf if leaf > eps else eps))
+        if d <= tolerance:
+            return d
+        best = d
+
+    if i > 0:
+        leaf = leaves[i - 1]
+        d = abs(value - leaf) / (-leaf if leaf < -eps else (leaf if leaf > eps else eps))
+        if d <= tolerance:
+            return d
+        if d < best:
+            best = d
+
+    if value >= 0.0:
+        if 0 < hi0 < i:
+            leaf = leaves[hi0 - 1]
+            d = abs(value - leaf) / (-leaf if leaf < -eps else (leaf if leaf > eps else eps))
+            if d <= tolerance:
+                return d
+            if d < best:
+                best = d
+        first = leaves[0]
+        if first < -eps:
+            d = (value - first) / -first
+            if d < best:
+                best = d
+    else:
+        if i < lo0 < k:
+            leaf = leaves[lo0]
+            d = abs(value - leaf) / (-leaf if leaf < -eps else (leaf if leaf > eps else eps))
+            if d <= tolerance:
+                return d
+            if d < best:
+                best = d
+        last = leaves[-1]
+        if last > eps:
+            d = (last - value) / last
+            if d < best:
+                best = d
+
+    return best
 
 
 def detect_report_drift(
@@ -179,17 +270,22 @@ def detect_report_drift(
     empty registry every amount is an orphan: a builder that failed to hand over
     the snapshot must read as loud drift, not silent green.
     """
-    leaves = [leaf for leaf in canonical_leaves if math.isfinite(leaf)]
+    leaf_set: set[float] | None = None
+    leaves: list[float] | None = None
+    lo0 = 0
+    hi0 = 0
+    can_exact_accept = tolerance >= 0.0
 
-    def _nearest_gap(candidates: tuple[float, ...]) -> float | None:
-        """Smallest relative distance from any sign-candidate to any leaf."""
-        if not leaves:
-            return None
-        return min(
-            abs(value - leaf) / max(abs(leaf), _ABS_EPSILON)
-            for value in candidates
-            for leaf in leaves
-        )
+    def _ensure_sorted() -> list[float]:
+        nonlocal leaf_set, leaves, lo0, hi0
+        if leaf_set is None:
+            leaf_set = {leaf for leaf in canonical_leaves if math.isfinite(leaf)}
+        if leaves is None:
+            leaves = sorted(leaf_set)
+            if leaves:
+                lo0 = bisect_left(leaves, -_ABS_EPSILON)
+                hi0 = bisect_right(leaves, _ABS_EPSILON)
+        return leaves
 
     total = 0
     findings: list[ReportDriftFinding] = []
@@ -198,11 +294,13 @@ def detect_report_drift(
     orphan_occurrences = 0
     orphan_tokens: dict[str, None] = {}  # ordered dedup (redaction set)
     for match in _AMOUNT_RE.finditer(report_text):
+        num_s, suffix, neg_pre, neg_post, paren, close = match.group(
+            "num", "suffix", "neg_pre", "neg_post", "paren", "close"
+        )
         try:
-            value = float(match.group("num").replace(",", ""))
+            value = float(num_s.replace(",", ""))
         except ValueError:
             continue
-        suffix = match.group("suffix")
         if suffix:
             value *= _SUFFIX_SCALE[suffix.lower()]
         # An explicit minus is unambiguous → the signed value only. Accounting
@@ -211,27 +309,55 @@ def detect_report_drift(
         # ($5.00B)" does), so a paren-wrapped amount matches a leaf of EITHER
         # sign — the sign false-accept costs nothing, a false flag on every
         # parenthetical aside costs a triage glance each.
-        if match.group("neg_pre") or match.group("neg_post"):
-            candidates: tuple[float, ...] = (-value,)
-        elif match.group("paren") and match.group("close"):
-            candidates = (value, -value)
+        if neg_pre or neg_post:
+            v0 = -value
+            dual_sign = False
+        elif paren and close:
+            v0 = value
+            dual_sign = True
         else:
-            candidates = (value,)
+            v0 = value
+            dual_sign = False
+
         total += 1
-        gap = _nearest_gap(candidates)
-        if gap is not None and gap <= tolerance:
-            continue
+        if leaf_set is None:
+            leaf_set = {leaf for leaf in canonical_leaves if math.isfinite(leaf)}
+
+        if not leaf_set:
+            gap: float | None = None
+        elif not dual_sign:
+            if can_exact_accept and v0 in leaf_set:
+                continue
+            sorted_leaves = leaves if leaves is not None else _ensure_sorted()
+            gap = _nearest_gap_sorted(v0, sorted_leaves, lo0, hi0, tolerance)
+            if gap <= tolerance:
+                continue
+        else:
+            neg_v0 = -v0
+            if can_exact_accept and (v0 in leaf_set or neg_v0 in leaf_set):
+                continue
+            sorted_leaves = leaves if leaves is not None else _ensure_sorted()
+            gap = _nearest_gap_sorted(v0, sorted_leaves, lo0, hi0, tolerance)
+            if gap <= tolerance:
+                continue
+            neg_gap = _nearest_gap_sorted(neg_v0, sorted_leaves, lo0, hi0, tolerance)
+            if neg_gap < gap:
+                gap = neg_gap
+            if gap <= tolerance:
+                continue
+
         unmatched_count += 1
+        token = match.group(0).rstrip()
         if gap is not None and gap <= approximation_band:
             approximate_count += 1
         else:
             orphan_occurrences += 1
-            orphan_tokens[match.group(0).rstrip()] = None
+            orphan_tokens[token] = None
         if len(findings) < max_findings:
             findings.append(
                 ReportDriftFinding(
-                    token=match.group(0).rstrip(),
-                    value=candidates[0],
+                    token=token,
+                    value=v0,
                     nearest_gap=gap,
                 )
             )

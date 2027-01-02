@@ -35,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -92,11 +93,30 @@ _MIGRATED_COLUMNS: tuple[tuple[str, str], ...] = (
 _CREATE_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_artifacts_ticker_created ON artifacts(ticker, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_artifacts_ticker_type_created ON artifacts(ticker, type, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_artifacts_ticker_archived_created ON artifacts(ticker, archived, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_artifacts_created ON artifacts(created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_artifacts_archived_created ON artifacts(archived, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_artifacts_archived_ticker ON artifacts(archived, ticker)",
     "CREATE INDEX IF NOT EXISTS idx_artifacts_verdict ON artifacts(verdict) WHERE verdict IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS idx_artifacts_archived ON artifacts(archived)",
 ]
+
+_UPDATE_SUMMARY_SQL = """
+UPDATE artifacts SET
+    verdict = ?,
+    entry_price = ?,
+    target_price = ?,
+    target_date = ?,
+    tagline = ?,
+    headline = ?,
+    primary_provider = ?,
+    fairly_valued = ?
+WHERE id = ?
+"""
+
+# Cap each keyset SELECT page so streaming backfills stay L2-cache sized even
+# when callers commit every 500 rows.
+_REBUILD_FETCH_CHUNK_SIZE = 100
 
 _SUMMARY_COLUMNS = (
     "id, ticker, cross_tickers, type, verdict, created_at, archived, "
@@ -152,6 +172,7 @@ def _parse_dt(value: str | None) -> datetime | None:
 # an identifier than an emphasis marker, and blanket-stripping it would mangle
 # real text.
 _INLINE_MD_CHARS = "*`"
+_INLINE_MD_TRANSLATION = str.maketrans("", "", _INLINE_MD_CHARS)
 # A line made only of these (and ≥3 long) is a horizontal rule / thematic break
 # (``---`` / ``***`` / ``___`` and their space-separated forms) — decoration.
 _RULE_CHARS = frozenset("-*_ ")
@@ -163,10 +184,7 @@ def _strip_inline_markdown(line: str) -> str:
     Deliberately lightweight (no markdown parser): drop leading blockquote / list
     markers, then remove inline emphasis chars anywhere in the line.
     """
-    line = line.lstrip(">+-* \t")
-    for ch in _INLINE_MD_CHARS:
-        line = line.replace(ch, "")
-    return line.strip()
+    return line.lstrip(">+-* \t").translate(_INLINE_MD_TRANSLATION).strip()
 
 
 def _headline_from_summary(summary_text: str) -> str:
@@ -195,7 +213,7 @@ def _headline_from_summary(summary_text: str) -> str:
         hashes = len(line) - len(line.lstrip("#"))
         if 1 <= hashes <= 6 and (len(line) == hashes or line[hashes] == " "):
             continue
-        if len(line) >= 3 and set(line) <= _RULE_CHARS:  # horizontal rule
+        if len(line) >= 3 and _RULE_CHARS.issuperset(line):  # horizontal rule
             continue
         cleaned = _strip_inline_markdown(line)
         if cleaned:
@@ -203,7 +221,7 @@ def _headline_from_summary(summary_text: str) -> str:
     return summary_text[:120]
 
 
-def _row_to_summary(row: tuple[Any, ...]) -> ArtifactSummary:
+def _row_to_summary(row: Sequence[Any]) -> ArtifactSummary:
     (
         id_,
         ticker,
@@ -221,10 +239,13 @@ def _row_to_summary(row: tuple[Any, ...]) -> ArtifactSummary:
         primary_provider,
         fairly_valued,
     ) = row
+    cross_tickers = (
+        json.loads(cross_tickers_json) if cross_tickers_json and cross_tickers_json != "[]" else []
+    )
     return ArtifactSummary(
         id=id_,
         ticker=ticker,
-        cross_tickers=json.loads(cross_tickers_json) if cross_tickers_json else [],
+        cross_tickers=cross_tickers,
         type=type_,
         created_at=_parse_dt(created_at) or _now(),
         headline=headline or id_,
@@ -272,7 +293,8 @@ def summary_from_artifact(artifact: Artifact) -> ArtifactSummary:
     )
 
 
-def _artifact_to_row(artifact: Artifact) -> tuple[Any, ...]:
+def _extract_summary_projection(artifact: Artifact) -> tuple[Any, ...]:
+    """Extract the 8 mirror-column values in ``_UPDATE_SUMMARY_SQL`` order."""
     target_price = extract_target_price(artifact)
     target_date = extract_target_date(artifact, target_price)
     headline = (
@@ -281,22 +303,45 @@ def _artifact_to_row(artifact: Artifact) -> tuple[Any, ...]:
         else artifact.id
     )
     return (
+        extract_verdict(artifact),
+        extract_entry_price(artifact),
+        target_price,
+        target_date.isoformat() if target_date else None,
+        extract_tagline(artifact),
+        headline,
+        extract_primary_provider(artifact),
+        1 if extract_fairly_valued(artifact) else 0,
+    )
+
+
+def _artifact_to_row(artifact: Artifact) -> tuple[Any, ...]:
+    (
+        verdict,
+        entry_price,
+        target_price,
+        target_date_iso,
+        tagline,
+        headline,
+        primary_provider,
+        fairly_valued,
+    ) = _extract_summary_projection(artifact)
+    return (
         artifact.id,
         artifact.ticker,
         json.dumps(list(artifact.cross_tickers or [])),
         artifact.type,
-        extract_verdict(artifact),
+        verdict,
         artifact.meta.created_at.isoformat(),
         artifact.meta.last_viewed_at.isoformat() if artifact.meta.last_viewed_at else None,
         1 if artifact.meta.archived else 0,
-        extract_entry_price(artifact),
+        entry_price,
         target_price,
-        target_date.isoformat() if target_date else None,
+        target_date_iso,
         artifact.meta.source,
         headline,
-        extract_tagline(artifact),
-        extract_primary_provider(artifact),
-        1 if extract_fairly_valued(artifact) else 0,
+        tagline,
+        primary_provider,
+        fairly_valued,
         artifact.model_dump_json(),
     )
 
@@ -459,6 +504,7 @@ class SqliteArtifactStore:
         conn = await self._conn_ready()
         where: list[str] = []
         params: list[Any] = []
+        multi_ticker_scope = False
         if ticker is not None:
             where.append("ticker = ?")
             params.append(ticker.upper())
@@ -467,20 +513,33 @@ class SqliteArtifactStore:
             if not upper:
                 # Empty scope → no rows (don't degrade to the global page).
                 return []
-            placeholders = ", ".join("?" for _ in upper)
-            where.append(f"ticker IN ({placeholders})")
-            params.extend(upper)
+            if len(upper) == 1:
+                where.append("ticker = ?")
+                params.append(upper[0])
+            else:
+                # Bind the ticker set via a single json_each(?) parameter so
+                # arbitrarily large coverage sets never hit SQLite's variable
+                # limit (SQLITE_MAX_VARIABLE_NUMBER).
+                where.append("ticker IN (SELECT value FROM json_each(?))")
+                params.append(json.dumps(upper))
+                multi_ticker_scope = True
         if type is not None:
             where.append("type = ?")
             params.append(type)
         if not include_archived:
-            where.append("archived = 0")
+            # For multi-ticker coverage scopes, SQLite's planner otherwise
+            # prefers idx_artifacts_archived_created to avoid a temp sort and
+            # scans every unarchived row in the store checking ticker one by
+            # one. Unary '+' disqualifies archived from index selection so
+            # multi-ticker scopes drive from idx_artifacts_ticker_created
+            # (single-ticker scopes still use idx_artifacts_ticker_archived_created).
+            where.append("+archived = 0" if multi_ticker_scope else "archived = 0")
         clause = ("WHERE " + " AND ".join(where)) if where else ""
         sql = f"SELECT {_SUMMARY_COLUMNS} FROM artifacts {clause} ORDER BY created_at DESC LIMIT ?"
         params.append(limit)
         async with conn.execute(sql, params) as cur:
             rows = await cur.fetchall()
-        return [_row_to_summary(tuple(r)) for r in rows]
+        return [_row_to_summary(r) for r in rows]
 
     async def count(
         self,
@@ -512,9 +571,12 @@ class SqliteArtifactStore:
             upper = sorted({t.upper() for t in tickers})
             if not upper:
                 return 0
-            placeholders = ", ".join("?" for _ in upper)
-            where.append(f"ticker IN ({placeholders})")
-            params.extend(upper)
+            if len(upper) == 1:
+                where.append("ticker = ?")
+                params.append(upper[0])
+            else:
+                where.append("ticker IN (SELECT value FROM json_each(?))")
+                params.append(json.dumps(upper))
         if created_after is not None:
             # Stored as ``created_at.isoformat()`` (UTC, ``+00:00`` suffix);
             # the route passes a tz-aware UTC cutoff so the ISO strings sort
@@ -623,57 +685,50 @@ class SqliteArtifactStore:
         Gated behind ``SUMMARY_PROJECTION_VERSION`` at startup so it only runs
         when the projection logic actually changed.
         """
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}")
         conn = await self._conn_ready()
-        async with conn.execute("SELECT id, payload FROM artifacts") as cur:
-            rows = await cur.fetchall()
-
+        page_size = min(batch_size, _REBUILD_FETCH_CHUNK_SIZE)
+        last_rowid: int | None = None
         updated = 0
-        pending = 0
-        for artifact_id, payload in rows:
-            try:
-                artifact = Artifact.model_validate_json(payload)
-            except (ValueError, TypeError, KeyError):
-                logger.warning("rebuild_summaries: skipping unparseable artifact %s", artifact_id)
-                continue
-            target_price = extract_target_price(artifact)
-            target_date = extract_target_date(artifact, target_price)
-            headline = (
-                (_headline_from_summary(artifact.outputs.summary_text) or artifact.id)
-                if artifact.outputs
-                else artifact.id
-            )
-            await conn.execute(
-                """
-                UPDATE artifacts SET
-                    verdict = ?,
-                    entry_price = ?,
-                    target_price = ?,
-                    target_date = ?,
-                    tagline = ?,
-                    headline = ?,
-                    primary_provider = ?,
-                    fairly_valued = ?
-                WHERE id = ?
-                """,
-                (
-                    extract_verdict(artifact),
-                    extract_entry_price(artifact),
-                    target_price,
-                    target_date.isoformat() if target_date else None,
-                    extract_tagline(artifact),
-                    headline,
-                    extract_primary_provider(artifact),
-                    1 if extract_fairly_valued(artifact) else 0,
-                    artifact_id,
-                ),
-            )
-            updated += 1
-            pending += 1
-            if pending >= batch_size:
-                await conn.commit()
-                pending = 0
-        if pending:
+        pending_updates: list[tuple[Any, ...]] = []
+
+        while True:
+            if last_rowid is None:
+                sql = "SELECT rowid, id, payload FROM artifacts ORDER BY rowid ASC LIMIT ?"
+                page_params: tuple[Any, ...] = (page_size,)
+            else:
+                sql = (
+                    "SELECT rowid, id, payload FROM artifacts "
+                    "WHERE rowid > ? ORDER BY rowid ASC LIMIT ?"
+                )
+                page_params = (last_rowid, page_size)
+            async with conn.execute(sql, page_params) as cur:
+                rows = list(await cur.fetchall())
+            if not rows:
+                break
+            last_rowid = int(rows[-1][0])
+            for _rowid, artifact_id, payload in rows:
+                try:
+                    artifact = Artifact.model_validate_json(payload)
+                except (ValueError, TypeError, KeyError):
+                    logger.warning(
+                        "rebuild_summaries: skipping unparseable artifact %s", artifact_id
+                    )
+                    continue
+                pending_updates.append((*_extract_summary_projection(artifact), artifact_id))
+                if len(pending_updates) >= batch_size:
+                    await conn.executemany(_UPDATE_SUMMARY_SQL, pending_updates)
+                    await conn.commit()
+                    updated += len(pending_updates)
+                    pending_updates.clear()
+            # Release page payload strings before reading the next page.
+            rows.clear()
+
+        if pending_updates:
+            await conn.executemany(_UPDATE_SUMMARY_SQL, pending_updates)
             await conn.commit()
+            updated += len(pending_updates)
         if updated:
             logger.info(
                 "rebuild_summaries: re-projected mirror columns for %d artifact(s)", updated

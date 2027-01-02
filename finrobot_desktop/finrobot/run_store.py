@@ -90,9 +90,14 @@ CREATE TABLE IF NOT EXISTS run_artifacts (
 
 _CREATE_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_runs_ticker ON runs(ticker)",
+    "CREATE INDEX IF NOT EXISTS idx_runs_ticker_created ON runs(ticker, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_runs_created ON runs(created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_runs_status_completed ON runs(status, completed_at, run_id)",
     "CREATE INDEX IF NOT EXISTS idx_events_run ON run_events(run_id, seq)",
     "CREATE INDEX IF NOT EXISTS idx_run_artifacts_run ON run_artifacts(run_id)",
+    "CREATE INDEX IF NOT EXISTS idx_run_artifacts_run_created "
+    "ON run_artifacts(run_id, created_at ASC)",
+    "CREATE INDEX IF NOT EXISTS idx_run_artifacts_file_path ON run_artifacts(file_path)",
 ]
 
 # Column order consumed by _row_to_run; keep the SELECT lists below in sync
@@ -100,6 +105,9 @@ _CREATE_INDEXES = [
 _RUN_SELECT_COLUMNS = (
     "run_id, pipeline_type, ticker, status, created_at, completed_at, "
     "duration_s, result_text, result_json, error, language, source_artifact_id"
+)
+_RUN_SELECT_COLUMNS_QUALIFIED = ", ".join(
+    f"r.{col.strip()}" for col in _RUN_SELECT_COLUMNS.split(",")
 )
 
 
@@ -382,19 +390,27 @@ class RunStore:
         """
         if not tickers:
             return {}
-        uppers = [t.upper() for t in tickers]
+        uppers = list(dict.fromkeys(t.upper() for t in tickers))
         placeholders = ",".join("?" * len(uppers))
         conn = await self._ensure_connection()
+        # Evaluate ROW_NUMBER() over the covering index idx_runs_ticker_created
+        # (run_id, ticker, created_at) so historical result_json blobs are never
+        # read from the table heap, then join back by PK for the rn = 1 winners.
         async with conn.execute(
-            f"SELECT {_RUN_SELECT_COLUMNS} FROM runs "
-            f"WHERE ticker IN ({placeholders}) ORDER BY created_at DESC",
+            f"SELECT {_RUN_SELECT_COLUMNS_QUALIFIED} FROM runs r "
+            f"JOIN ("
+            f"SELECT run_id, "
+            f"ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY created_at DESC) AS rn "
+            f"FROM runs WHERE ticker IN ({placeholders})"
+            f") latest ON r.run_id = latest.run_id "
+            f"WHERE latest.rn = 1",
             uppers,
-        ) as cursor:
-            rows = await cursor.fetchall()
+        ) as cur:
+            rows = await cur.fetchall()
         out: dict[str, RunRecord] = {}
         for row in rows:
             record = _row_to_run(row)
-            out.setdefault(record.ticker, record)  # newest first → first wins
+            out.setdefault(record.ticker, record)
         return out
 
     async def finish_run(
@@ -443,13 +459,11 @@ class RunStore:
                      FROM run_events WHERE run_id = ?),
                     ?, ?
                 )
+                RETURNING seq
                 """,
                 (run_id, run_id, json.dumps(event), now),
-            ) as cursor:
-                seq = cursor.lastrowid
-            # Fetch the actual seq value (lastrowid is the AUTOINCREMENT id, not seq)
-            async with conn.execute("SELECT seq FROM run_events WHERE id = ?", (seq,)) as cursor:
-                row = await cursor.fetchone()
+            ) as cur:
+                row = await cur.fetchone()
             await conn.commit()
             if row is None:
                 raise RuntimeError(f"Failed to read back seq for run {run_id}")

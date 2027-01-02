@@ -17,6 +17,7 @@ refuse, just offer less).
 from __future__ import annotations
 
 import asyncio
+import bisect
 import json
 import logging
 import os
@@ -106,12 +107,201 @@ class SymbolHit:
     name: str
 
 
+def _prefix_upper(prefix: str) -> str | None:
+    """Exclusive lexicographic upper bound for strings starting with ``prefix``.
+
+    Returns ``None`` only when every code unit in ``prefix`` is ``U+10FFFF``.
+    """
+    end = len(prefix)
+    while end > 0 and ord(prefix[end - 1]) == 0x10FFFF:
+        end -= 1
+    if end == 0:
+        return None
+    return prefix[: end - 1] + chr(ord(prefix[end - 1]) + 1)
+
+
 class SymbolIndex:
     """In-memory searchable view over the symbol universe."""
 
     def __init__(self, entries: list[SymbolEntry]) -> None:
         self.entries = entries
-        self._by_symbol = {e.symbol: e for e in entries}
+        by_symbol: dict[str, SymbolEntry] = {}
+        for e in entries:
+            by_symbol[e.symbol] = e
+        self._by_symbol = by_symbol
+
+        n = len(entries)
+        if not n:
+            self._order_rank: list[int] = []
+            self._order_sym: list[str] = []
+            self._sym_to_pos: dict[str, int] = {}
+            self._dup_sym_to_pos: dict[str, list[int]] = {}
+            self._sym_b1: dict[str, list[int]] = {}
+            self._sym_b2: dict[str, list[int]] = {}
+            self._word_b1: dict[str, list[int]] = {}
+            self._word_b2: dict[str, list[int]] = {}
+            self._sym_sorted: list[str] = []
+            self._sym_pos: list[int] = []
+            self._vocab_sorted: list[str] = []
+            self._vocab_postings: list[list[int]] = []
+            return
+
+        # Sort entries once by (rank, symbol) so every posting list populated
+        # in ascending ``pos`` order is inherently rank-ordered without sorting
+        # individual posting lists.
+        order = sorted(range(n), key=lambda i: (entries[i].rank, entries[i].symbol))
+        order_rank: list[int] = [0] * n
+        order_sym: list[str] = [""] * n
+        sym_to_pos: dict[str, int] = {}
+        dup_sym_to_pos: dict[str, list[int]] = {}
+        has_dups = False
+
+        sym_b1: dict[str, list[int]] = {}
+        sym_b2: dict[str, list[int]] = {}
+        word_b1: dict[str, list[int]] = {}
+        word_b2: dict[str, list[int]] = {}
+        vocab_tmp: dict[str, list[int]] = {}
+        sym_pairs: list[tuple[str, int]] = []
+
+        b1_get = sym_b1.get
+        b2_get = sym_b2.get
+        wb1_get = word_b1.get
+        wb2_get = word_b2.get
+        v_get = vocab_tmp.get
+
+        for pos, idx in enumerate(order):
+            e = entries[idx]
+            sym = e.symbol
+            order_rank[pos] = e.rank
+            order_sym[pos] = sym
+            sym_pairs.append((sym, pos))
+            if not has_dups:
+                if sym in sym_to_pos:
+                    has_dups = True
+                    dup_sym_to_pos = {k: [v] for k, v in sym_to_pos.items()}
+                    dup_sym_to_pos[sym].append(pos)
+                else:
+                    sym_to_pos[sym] = pos
+            else:
+                lst_d = dup_sym_to_pos.get(sym)
+                if lst_d is None:
+                    dup_sym_to_pos[sym] = [pos]
+                else:
+                    lst_d.append(pos)
+
+            if sym:
+                p1 = sym[:1]
+                lst = b1_get(p1)
+                if lst is None:
+                    sym_b1[p1] = [pos]
+                else:
+                    lst.append(pos)
+                if len(sym) >= 2:
+                    p2 = sym[:2]
+                    lst2 = b2_get(p2)
+                    if lst2 is None:
+                        sym_b2[p2] = [pos]
+                    else:
+                        lst2.append(pos)
+
+            words = e.name_words
+            if len(words) == 1:
+                w = words[0]
+                if w:
+                    lst = wb1_get(w[:1])
+                    if lst is None:
+                        word_b1[w[:1]] = [pos]
+                    else:
+                        lst.append(pos)
+                    if len(w) >= 2:
+                        w2 = w[:2]
+                        lst2 = wb2_get(w2)
+                        if lst2 is None:
+                            word_b2[w2] = [pos]
+                        else:
+                            lst2.append(pos)
+                    vlst = v_get(w)
+                    if vlst is None:
+                        vocab_tmp[w] = [pos]
+                    else:
+                        vlst.append(pos)
+            elif len(words) > 1:
+                seen_w: set[str] = set()
+                seen1: set[str] = set()
+                seen2: set[str] = set()
+                for w in words:
+                    if not w or w in seen_w:
+                        continue
+                    seen_w.add(w)
+                    p1 = w[:1]
+                    if p1 not in seen1:
+                        seen1.add(p1)
+                        lst = wb1_get(p1)
+                        if lst is None:
+                            word_b1[p1] = [pos]
+                        else:
+                            lst.append(pos)
+                    if len(w) >= 2:
+                        p2 = w[:2]
+                        if p2 not in seen2:
+                            seen2.add(p2)
+                            lst2 = wb2_get(p2)
+                            if lst2 is None:
+                                word_b2[p2] = [pos]
+                            else:
+                                lst2.append(pos)
+                    vlst = v_get(w)
+                    if vlst is None:
+                        vocab_tmp[w] = [pos]
+                    else:
+                        vlst.append(pos)
+
+        sym_pairs.sort()
+        self._order_rank = order_rank
+        self._order_sym = order_sym
+        self._sym_to_pos = sym_to_pos
+        self._dup_sym_to_pos = dup_sym_to_pos
+        self._sym_b1 = sym_b1
+        self._sym_b2 = sym_b2
+        self._word_b1 = word_b1
+        self._word_b2 = word_b2
+        self._sym_sorted = [s for s, _ in sym_pairs]
+        self._sym_pos = [p for _, p in sym_pairs]
+        vocab_sorted = sorted(vocab_tmp.keys())
+        self._vocab_sorted = vocab_sorted
+        self._vocab_postings = [vocab_tmp[w] for w in vocab_sorted]
+
+    def _scan_ranked(
+        self,
+        plist: list[int],
+        seen: set[int],
+        top: list[tuple[int, str, int]],
+        limit: int,
+        tau_score: int | None,
+        tau_sym: str,
+    ) -> tuple[int | None, str]:
+        """Scan a rank-ordered posting list, stopping once rank exceeds ``tau_score``."""
+        order_rank = self._order_rank
+        order_sym = self._order_sym
+        for pos in plist:
+            if pos in seen:
+                continue
+            r = order_rank[pos]
+            sym = order_sym[pos]
+            if tau_score is not None and (r > tau_score or (r == tau_score and sym >= tau_sym)):
+                break
+            seen.add(pos)
+            item = (r, sym, pos)
+            if len(top) < limit:
+                top.append(item)
+                if len(top) == limit:
+                    top.sort()
+                    tau_score, tau_sym, _ = top[-1]
+            else:
+                top[-1] = item
+                top.sort()
+                tau_score, tau_sym, _ = top[-1]
+        return tau_score, tau_sym
 
     def search(self, q: str, limit: int = 8) -> list[SymbolHit]:
         """Rank matches for ``q`` by market cap, with a bounded bonus for an exact
@@ -123,31 +313,137 @@ class SymbolIndex:
         prefix toward a mega-cap isn't buried by a tiny exact ticker. Junk /
         empty / over-long queries return ``[]`` — never raise."""
         q_norm = (q or "").strip().upper()  # tolerate None/empty defensively
-        if not q_norm:
+        if not q_norm or limit <= 0 or not self._order_rank:
             return []
         # Canonical query variant (brk.b -> BRK-B) via the shared chokepoint so a
         # dot-typed class share matches the hyphen symbol SEC/providers use.
         # Junk (CJK / illegal chars / > 12 chars) adds no variant and matches
         # nothing.
-        sym_variants = {q_norm}
+        sym_variants = [q_norm]
         try:
-            sym_variants.add(validate_ticker(q))
+            canon = validate_ticker(q)
+            if canon != q_norm:
+                sym_variants.append(canon)
         except ValueError:
             pass
         q_word = q.strip().lower()
         exact_bonus = _EXACT_MATCH_RANK_BONUS if len(q_norm) >= _EXACT_BONUS_MIN_QUERY_LEN else 0
 
-        scored: list[tuple[int, str]] = []  # (score, symbol); lower score ranks first
-        for e in self.entries:
-            exact = e.symbol in sym_variants
-            sym_prefix = any(e.symbol.startswith(v) for v in sym_variants)
-            name_prefix = any(w.startswith(q_word) for w in e.name_words)
-            if not (exact or sym_prefix or name_prefix):
-                continue
-            score = e.rank - (exact_bonus if exact else 0)
-            scored.append((score, e.symbol))
-        scored.sort()
-        return [SymbolHit(s, self._by_symbol[s].name) for _, s in scored[:limit]]
+        order_rank = self._order_rank
+        order_sym = self._order_sym
+        seen: set[int] = set()
+        top: list[tuple[int, str, int]] = []
+        tau_score: int | None = None
+        tau_sym = ""
+
+        # 1. Exact symbol matches in O(1) — evaluated before prefix scans so
+        # non-exact scans can prune strictly against ``(tau_score, tau_sym)``.
+        if not self._dup_sym_to_pos:
+            sym_to_pos = self._sym_to_pos
+            for v in sym_variants:
+                pos = sym_to_pos.get(v)
+                if pos is not None and pos not in seen:
+                    seen.add(pos)
+                    r = order_rank[pos] - exact_bonus
+                    sym = order_sym[pos]
+                    item = (r, sym, pos)
+                    if len(top) < limit:
+                        top.append(item)
+                        if len(top) == limit:
+                            top.sort()
+                            tau_score, tau_sym, _ = top[-1]
+                    elif r < tau_score or (r == tau_score and sym < tau_sym):  # type: ignore[operator]
+                        top[-1] = item
+                        top.sort()
+                        tau_score, tau_sym, _ = top[-1]
+        else:
+            dup_map = self._dup_sym_to_pos
+            for v in sym_variants:
+                for pos in dup_map.get(v, ()):
+                    if pos in seen:
+                        continue
+                    seen.add(pos)
+                    r = order_rank[pos] - exact_bonus
+                    sym = order_sym[pos]
+                    item = (r, sym, pos)
+                    if len(top) < limit:
+                        top.append(item)
+                        if len(top) == limit:
+                            top.sort()
+                            tau_score, tau_sym, _ = top[-1]
+                    elif r < tau_score or (r == tau_score and sym < tau_sym):  # type: ignore[operator]
+                        top[-1] = item
+                        top.sort()
+                        tau_score, tau_sym, _ = top[-1]
+
+        # 2. Symbol-prefix matches: O(1) rank-ordered bucket lookup for 1–2 char
+        # prefixes, binary search on the sorted symbol table for 3+ chars.
+        bisect_left = bisect.bisect_left
+        sym_sorted = self._sym_sorted
+        sym_pos = self._sym_pos
+        sym_b1 = self._sym_b1
+        sym_b2 = self._sym_b2
+        for v in sym_variants:
+            lv = len(v)
+            if lv <= 2:
+                plist = sym_b1.get(v) if lv == 1 else sym_b2.get(v)
+                if plist:
+                    tau_score, tau_sym = self._scan_ranked(
+                        plist, seen, top, limit, tau_score, tau_sym
+                    )
+            else:
+                lo = bisect_left(sym_sorted, v)
+                upper = _prefix_upper(v)
+                hi = bisect_left(sym_sorted, upper, lo) if upper is not None else len(sym_sorted)
+                for k in range(lo, hi):
+                    pos = sym_pos[k]
+                    if pos in seen:
+                        continue
+                    r = order_rank[pos]
+                    sym = order_sym[pos]
+                    if tau_score is not None and (
+                        r > tau_score or (r == tau_score and sym >= tau_sym)
+                    ):
+                        continue
+                    seen.add(pos)
+                    item = (r, sym, pos)
+                    if len(top) < limit:
+                        top.append(item)
+                        if len(top) == limit:
+                            top.sort()
+                            tau_score, tau_sym, _ = top[-1]
+                    else:
+                        top[-1] = item
+                        top.sort()
+                        tau_score, tau_sym, _ = top[-1]
+
+        # 3. Company-name word-prefix matches: O(1) rank-ordered 1–2 char
+        # bucket lookup, or binary search over the sorted vocabulary with
+        # rank-ordered postings and early termination for 3+ chars.
+        if q_word:
+            lw = len(q_word)
+            if lw <= 2:
+                plist = self._word_b1.get(q_word) if lw == 1 else self._word_b2.get(q_word)
+                if plist:
+                    tau_score, tau_sym = self._scan_ranked(
+                        plist, seen, top, limit, tau_score, tau_sym
+                    )
+            else:
+                vocab_sorted = self._vocab_sorted
+                lo = bisect_left(vocab_sorted, q_word)
+                upper = _prefix_upper(q_word)
+                hi = (
+                    bisect_left(vocab_sorted, upper, lo) if upper is not None else len(vocab_sorted)
+                )
+                v_post = self._vocab_postings
+                for k in range(lo, hi):
+                    tau_score, tau_sym = self._scan_ranked(
+                        v_post[k], seen, top, limit, tau_score, tau_sym
+                    )
+
+        top.sort()
+        by_symbol = self._by_symbol
+        return [SymbolHit(s, by_symbol[s].name) for _, s, _ in top]
 
 
 def _name_words(name: str) -> tuple[str, ...]:

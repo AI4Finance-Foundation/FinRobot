@@ -8,10 +8,11 @@ universe, verified live 2026-06-16: NVDA/AAPL/MSFT … descending).
 
 from __future__ import annotations
 
-import pytest
-
 import asyncio
+import random
 import time
+
+import pytest
 
 from finrobot.engine.data import symbol_index as si
 from finrobot.engine.data.symbol_index import (
@@ -261,3 +262,165 @@ def test_duplicate_symbol_kept_once_best_rank() -> None:
     foos = [e for e in idx.entries if e.symbol == "FOO"]
     assert len(foos) == 1
     assert foos[0].rank == 0  # earliest (bigger cap) wins
+
+
+# --- indexed search equivalence against brute-force oracle ----------------
+
+
+def _brute_force_search(
+    entries: list[SymbolEntry], q: str | None, limit: int = 8
+) -> list[tuple[str, str]]:
+    q_norm = (q or "").strip().upper()
+    if not q_norm or limit <= 0:
+        return []
+    sym_variants = {q_norm}
+    try:
+        sym_variants.add(validate_ticker(q))  # type: ignore[arg-type]
+    except ValueError:
+        pass
+    q_word = q.strip().lower()  # type: ignore[union-attr]
+    exact_bonus = si._EXACT_MATCH_RANK_BONUS if len(q_norm) >= si._EXACT_BONUS_MIN_QUERY_LEN else 0
+    by_symbol = {e.symbol: e for e in entries}
+    scored: list[tuple[int, str]] = []
+    for e in entries:
+        exact = e.symbol in sym_variants
+        sym_prefix = any(e.symbol.startswith(v) for v in sym_variants)
+        name_prefix = any(w.startswith(q_word) for w in e.name_words)
+        if not (exact or sym_prefix or name_prefix):
+            continue
+        scored.append((e.rank - (exact_bonus if exact else 0), e.symbol))
+    scored.sort()
+    return [(s, by_symbol[s].name) for _, s in scored[:limit]]
+
+
+def test_indexed_search_matches_bruteforce_oracle_randomized() -> None:
+    """Randomized non-monotonic / duplicate-rank universe must match brute-force
+    linear scan + full sort 100% across query lengths, exact-bonus windows,
+    dotted share-class variants, duplicate words, and limit values."""
+    rng = random.Random(20260702)
+    syms_pool = [
+        "A",
+        "AA",
+        "AAA",
+        "AAPL",
+        "AAP",
+        "APP",
+        "AP",
+        "AMZN",
+        "B",
+        "BA",
+        "BRK-A",
+        "BRK-B",
+        "BF-A",
+        "BF-B",
+        "RIO.L",
+        "MSFT",
+        "MU",
+        "NVDA",
+        "GOOG",
+        "Z",
+        "ZB",
+    ]
+    words_pool = [
+        "Apple",
+        "AppLovin",
+        "Applied",
+        "Apollo",
+        "Amazon",
+        "Alpha",
+        "Asset",
+        "American",
+        "Berkshire",
+        "Hathaway",
+        "Beta",
+        "Micro",
+        "Microsoft",
+        "Micron",
+        "Nvidia",
+        "Global",
+        "Capital",
+        "Systems",
+        "Zeta",
+        "Zebra",
+    ]
+    for trial in range(5):
+        entries: list[SymbolEntry] = []
+        for _ in range(250):
+            sym = rng.choice(syms_pool) + (
+                rng.choice(["", "X", "Y", "Z", "-A", "-B"]) if rng.random() < 0.6 else ""
+            )
+            words = tuple(
+                rng.choices(words_pool, k=rng.randint(0, 4))
+            )  # allows repeated & empty words
+            rank = rng.randint(-200, 2500) if trial % 2 == 0 else rng.randint(0, 40)
+            entries.append(SymbolEntry(sym, " ".join(words) or sym, rank, words))
+
+        idx = SymbolIndex(entries)
+        queries = [
+            "",
+            "   ",
+            None,
+            "a",
+            "A",
+            "ap",
+            "app",
+            "APP",
+            "aapl",
+            "b",
+            "br",
+            "brk",
+            "brk.b",
+            "BRK-B",
+            "bf.a",
+            "rio.l",
+            "micro",
+            "zebra",
+            "z",
+            "zz",
+            "zzz",
+            "'; --",
+            "苹果",
+            "A" * 30,
+            "  app  ",
+            "0",
+            "99",
+        ]
+        for q in queries:
+            for lim in (-1, 0, 1, 2, 8, 25, 100):
+                got = [(h.symbol, h.name) for h in idx.search(q, limit=lim)]  # type: ignore[arg-type]
+                expected = _brute_force_search(entries, q, limit=lim)
+                assert got == expected, f"trial={trial} q={q!r} limit={lim}: {got} != {expected}"
+
+
+def test_prefix_upper_bound_excludes_next_letter_boundary() -> None:
+    """Query 'a' must not leak symbol 'B' or name word 'B...' through bisect bounds."""
+    idx = _idx(
+        ("B", "Beta Holdings", 0),
+        ("A", "Alpha Holdings", 50),
+        ("AAPL", "Apple Inc", 10),
+    )
+    assert [h.symbol for h in idx.search("a", limit=10)] == ["AAPL", "A"]
+    assert [h.symbol for h in idx.search("b", limit=10)] == ["B"]
+
+
+def test_exact_bonus_boundary_and_negative_ranks() -> None:
+    """Verify exact-match promotion window and non-monotonic / negative ranks."""
+    idx = _idx(
+        ("AAPL", "Apple Inc", 2),
+        ("APP", "AppLovin Corp", 1002),  # score = 1002 - 1000 = 2, tie broken by symbol AAPL < APP
+        ("APX", "AppX Inc", 1001),  # score = 1001 -> beats APP (1002-1000=2? No, 1001 > 2!)
+        ("APPZ", "AppZeta", -500),  # negative rank -500 beats exact APP (score 2)
+    )
+    syms = [h.symbol for h in idx.search("app", limit=10)]
+    assert syms == ["APPZ", "AAPL", "APP", "APX"]
+
+
+def test_duplicate_symbols_constructed_directly() -> None:
+    """Direct construction with duplicate symbols preserves exact brute-force semantics."""
+    entries = [
+        SymbolEntry("FOO", "Foo One", 10, ("foo",)),
+        SymbolEntry("FOO", "Foo Two", 5, ("foo",)),
+    ]
+    idx = SymbolIndex(entries)
+    got = [(h.symbol, h.name) for h in idx.search("foo", limit=5)]
+    assert got == _brute_force_search(entries, "foo", limit=5)

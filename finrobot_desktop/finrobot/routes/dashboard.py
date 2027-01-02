@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import sqlite3
 import time
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+from operator import attrgetter
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -199,7 +202,6 @@ async def hit_rate(
         raise HTTPException(status_code=503, detail="Backend deps not initialized")
     store = deps.artifact_store
 
-    inputs = await _collect_signal_inputs(store, deps.data_layer, ticker_set)
     # Disclose sampling honestly (BUG-039): the cap only loses data when the
     # IN-scope, IN-window artifact count exceeds it. Compare against the SAME
     # population the buckets describe — scoped to `ticker_set` and cut to
@@ -217,8 +219,9 @@ async def hit_rate(
         if window_days is not None
         else None
     )
-    scoped_windowed_count = await store.count(
-        include_archived=False, tickers=ticker_set, created_after=cutoff
+    inputs, scoped_windowed_count = await asyncio.gather(
+        _collect_signal_inputs(store, deps.data_layer, ticker_set),
+        store.count(include_archived=False, tickers=ticker_set, created_after=cutoff),
     )
     is_sampled = scoped_windowed_count > _HIT_RATE_SAMPLE_CAP
 
@@ -278,17 +281,19 @@ async def recent_research(
         raise HTTPException(status_code=503, detail="Backend deps not initialized")
     store = deps.artifact_store
 
-    summaries = await store.list_by_ticker(
-        ticker=None,
-        include_archived=include_archived,
-        limit=500,
-    )
     # Full-store aggregates — NOT len(summaries). The summary list is capped at
     # 500 (compute bound for the card-assembly fan-out); past the cap
     # len(summaries) would silently report "500" as the total. The header
     # counts must reflect the true store, so query them directly.
-    total_in_store = await store.count(include_archived=include_archived)
-    distinct_ticker_count = await store.distinct_ticker_count(include_archived=include_archived)
+    summaries, total_in_store, distinct_ticker_count = await asyncio.gather(
+        store.list_by_ticker(
+            ticker=None,
+            include_archived=include_archived,
+            limit=500,
+        ),
+        store.count(include_archived=include_archived),
+        store.distinct_ticker_count(include_archived=include_archived),
+    )
     if not summaries:
         empty = RecentResearchResponse(
             items=[],
@@ -299,16 +304,18 @@ async def recent_research(
         _RECENT_CACHE[cache_key] = (now_ts, empty)
         return empty
 
-    # Group by ticker → pick top-N tickers by their latest-summary timestamp.
-    from collections import defaultdict
-
+    # Group by ticker and track latest timestamp in a single pass → pick top-N.
     by_ticker: dict[str, list[Any]] = defaultdict(list)
+    latest_by_ticker: dict[str, datetime] = {}
     for s in summaries:
         if s.ticker:
             by_ticker[s.ticker].append(s)
+            prev = latest_by_ticker.get(s.ticker)
+            if prev is None or s.created_at > prev:
+                latest_by_ticker[s.ticker] = s.created_at
     top_tickers = sorted(
-        by_ticker.keys(),
-        key=lambda t: max(s.created_at for s in by_ticker[t]),
+        latest_by_ticker,
+        key=latest_by_ticker.__getitem__,
         reverse=True,
     )[:limit]
 
@@ -348,9 +355,11 @@ async def recent_research(
         assemble_recent_tickers,
     )
 
+    created_at_key = attrgetter("created_at")
     inputs: list[RecentResearchInput] = []
     for ticker in top_tickers:
-        group = sorted(by_ticker[ticker], key=lambda s: s.created_at, reverse=True)
+        group = by_ticker[ticker]
+        group.sort(key=created_at_key, reverse=True)
         latest = group[0]
         current = usd_quotes.get(ticker)
         for s in group:
@@ -467,6 +476,16 @@ async def _collect_signal_inputs(
     ]
 
 
+async def _resolve_fx_rate_to_usd(data_layer: Any, ccy: str) -> float | None:
+    """Resolve one non-USD currency's FX rate to USD, degrading to None on error."""
+    try:
+        rate: float = await data_layer.fx_rate_to_usd(ccy)
+    except _QUOTE_BATCH_DEGRADABLE + (ProviderError,) as exc:
+        logger.info("signal-price FX %s→USD failed — dropping signal: %s", ccy, exc)
+        return None
+    return rate
+
+
 async def _signal_prices_usd(
     quotes: dict[str, Quote | None],
     data_layer: Any,
@@ -485,6 +504,8 @@ async def _signal_prices_usd(
         a mixed-currency comparison.
     """
     out: dict[str, float | None] = {}
+    pending: list[tuple[str, float, str]] = []
+    unique_ccys: dict[str, None] = {}
     for ticker, quote in quotes.items():
         price = quote.price if quote is not None else None
         if price is None or price <= 0:
@@ -498,13 +519,15 @@ async def _signal_prices_usd(
             # Currency unknown — cannot align to USD; abstain rather than assume USD.
             out[ticker] = None
             continue
-        try:
-            rate = await data_layer.fx_rate_to_usd(ccy)
-        except _QUOTE_BATCH_DEGRADABLE + (ProviderError,) as exc:
-            logger.info(
-                "signal-price FX %s→USD failed for %s — dropping signal: %s", ccy, ticker, exc
-            )
-            out[ticker] = None
-            continue
-        out[ticker] = price * rate
+        pending.append((ticker, price, ccy))
+        unique_ccys[ccy] = None
+
+    if pending:
+        resolved = await asyncio.gather(
+            *(_resolve_fx_rate_to_usd(data_layer, ccy) for ccy in unique_ccys)
+        )
+        rates = dict(zip(unique_ccys, resolved, strict=True))
+        for ticker, price, ccy in pending:
+            rate = rates[ccy]
+            out[ticker] = None if rate is None else price * rate
     return out

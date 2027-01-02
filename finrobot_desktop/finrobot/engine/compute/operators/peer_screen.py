@@ -61,7 +61,6 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Iterable
 from typing import Any, Final
 
 from finrobot.engine.primitives.industry import semiconductor_role
@@ -288,8 +287,9 @@ def _normalize_issuer_name(name: str) -> str:
     both) → ``ROYALBANKOFCANADA``; "Alphabet Inc. Class A" / "Alphabet Inc." →
     ``ALPHABET``. Returns ``""`` for an empty/absent name (no identity → the caller
     falls back to the base symbol and never merges on an empty key)."""
-    cleaned = "".join(ch if ch.isalnum() else " " for ch in name.upper())
-    tokens = [t for t in cleaned.split() if t and t not in _ISSUER_NAME_NOISE_TOKENS]
+    tokens = [
+        t for t in _ALNUM_TOKEN_RE.findall(name.upper()) if t not in _ISSUER_NAME_NOISE_TOKENS
+    ]
     while tokens and len(tokens[-1]) == 1 and tokens[-1].isalpha():
         tokens.pop()  # trailing class letter ("ALPHABET A")
     return "".join(tokens)
@@ -330,14 +330,23 @@ _NON_COMMON_NAME_TOKENS: Final[tuple[str, ...]] = (
 # note / baby-bond signature — a common-equity name never carries a rate. The primary
 # general catch for the bare-symbol preferreds the token list can't enumerate.
 _COUPON_RATE_RE: Final[re.Pattern[str]] = re.compile(r"\d\.\d{1,3}\s*%")
+# Alphanumeric token extractor matching ``ch.isalnum()`` across all Unicode code
+# points (excludes ``_`` which ``\w`` would include).
+_ALNUM_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"[^\W_]+")
 
 
 def _is_non_common_listing(ticker: str, raw_name: str) -> bool:
     """Whether a candidate is a non-common-stock listing (preferred / warrant / …),
     which must not enter a common-equity comp set."""
-    base = ticker.upper().split(".", 1)[0]
+    return _is_non_common_listing_base(_base_symbol(ticker), raw_name)
+
+
+def _is_non_common_listing_base(base: str, raw_name: str) -> bool:
+    """Non-common check using an already-normalized base symbol."""
     if _PREFERRED_TICKER_RE.search(base):
         return True
+    if not raw_name:
+        return False
     up = raw_name.upper()
     if any(tok in up for tok in _NON_COMMON_NAME_TOKENS):
         return True
@@ -483,31 +492,13 @@ def screen_peers(
         [str(s).upper() for s in payload.get("sector_screen") or []],
     ]
 
-    def in_band(mcap: float, tier_idx: int) -> bool:
-        # Ceiling is the same for every tier (never compare UP to a 20x+ giant).
-        # Floor is wider for the high-affinity tiers (1 = same industry, 2 =
-        # stock_peers) so a real but smaller peer is not excluded; the low-
-        # affinity sector tier (3) keeps the strict symmetric floor.
-        if mcap <= 0:
-            return False
-        floor_band = mcap_band if tier_idx >= 3 else high_affinity_floor_band
-        return target_mcap / floor_band <= mcap <= target_mcap * mcap_band
-
-    def meaningful(pe: float | None) -> bool:
-        # MEMBER gate only: pe > 0. A loss-maker carries no earnings-multiple
-        # information and is not a trading comp. A positive-but-high P/E stays IN
-        # the set — the NM cap that keeps a distorting multiple out of the comps_pe
-        # MEDIAN is applied downstream in multiples (touch-5 decoupling).
-        return pe is not None and pe > 0.0
-
-    def role_ok(sym: str) -> bool:
-        # A hand-curated cohort member is a human-verified true comp; the role
-        # gate exists to drop value-chain partners the provider text misclassifies,
-        # but the cohort is curated BECAUSE that same text fails on it (STX has no
-        # semiconductor token → role None → would be rejected). Protection overrides.
-        if sym in protected:
-            return True
-        return _value_chain_compatible(target_profile, profiles.get(sym))
+    # Precompute target role and market-cap band bounds once instead of
+    # recomputing semiconductor_role(target_profile) and target_mcap divisions
+    # on every candidate across multiple tier passes.
+    target_role = semiconductor_role(target_profile)
+    min_mcap_high = target_mcap / high_affinity_floor_band
+    min_mcap_sector = target_mcap / mcap_band
+    max_mcap = target_mcap * mcap_band
 
     # ── Same-issuer dedup (cross-listing / dual-class) ────────────────────────
     # A company reachable under two tickers (RY.TO Toronto + RY NYSE = Royal Bank
@@ -519,52 +510,37 @@ def screen_peers(
     # ``profiles`` company_name (the only target class that ships profiles).
     names_raw = payload.get("names") or {}
     cand_names: dict[str, str] = {}
+    raw_names: dict[str, str] = {}
     if isinstance(names_raw, dict):
         for sym, nm in names_raw.items():
-            cand_names[str(sym).upper()] = _normalize_issuer_name(str(nm or ""))
+            up_sym = str(sym).upper()
+            raw_str = str(nm or "")
+            cand_names[up_sym] = _normalize_issuer_name(raw_str)
+            raw_names[up_sym] = raw_str
     for sym, prof in profiles.items():
-        if sym not in cand_names or not cand_names[sym]:
+        raw_names.setdefault(sym, str(prof.get("company_name") or ""))
+        if not cand_names.get(sym):
             cand_names[sym] = _normalize_issuer_name(str(prof.get("company_name") or ""))
     target_name = _normalize_issuer_name(str(target_profile.get("company_name") or ""))
     target_base = _base_symbol(target)
 
-    def _name_of(sym: str) -> str:
-        return cand_names.get(sym, "")
-
-    # Raw (un-normalized) candidate names for the non-common-listing name backstop —
-    # ``cand_names`` above is normalized (legal-form/class tokens stripped), which
-    # would swallow a "preferred" token before it can be matched.
-    raw_names: dict[str, str] = {}
-    if isinstance(names_raw, dict):
-        for sym, nm in names_raw.items():
-            raw_names[str(sym).upper()] = str(nm or "")
-    for sym, prof in profiles.items():
-        raw_names.setdefault(sym, str(prof.get("company_name") or ""))
-
-    # Preferred / warrant / other non-common listings are not common-equity trading
-    # comps; drop them before selection. A preferred (MER-PK) trades near par, carries
-    # the PARENT's market cap + income statement, and its bank net-revenue caliber goes
-    # non-positive — which failed the WHOLE peer set's sanity check (C comps 2026-07-02).
-    # The same-issuer dedup only caught preferred whose common was ALSO in the set
-    # (RY-PZ.TO beside RY); this is the general catch.
-    non_common_drop: set[str] = {
-        sym
-        for tier_syms in tiers
-        for sym in tier_syms
-        if sym != target and _is_non_common_listing(sym, raw_names.get(sym, ""))
-    }
-    dropped_non_common = sorted(s for s in non_common_drop if s in quotes)
-
-    # Candidates that could actually be selected (a quote + inside their tier's
-    # band). Grouping over these keeps the primary listing selectable and shares
-    # band-membership across the cross-listing pair.
+    # Single pass over tiers: record first-seen tier for every unique non-target
+    # symbol, count quoted pool size, and detect non-common listings (preferred /
+    # warrant / baby-bond) once per unique quoted ticker.
     first_tier: dict[str, int] = {}
+    non_common_drop: set[str] = set()
+    seen_pool_count = 0
+    raw_names_get = raw_names.get
     for tier_idx, tier_syms in enumerate(tiers, start=1):
         for sym in tier_syms:
-            if sym == target or sym not in quotes:
+            if sym == target or sym in first_tier:
                 continue
-            first_tier.setdefault(sym, tier_idx)
-    band_ok = [s for s, t in first_tier.items() if in_band(quotes[s][0], t)]
+            first_tier[sym] = tier_idx
+            if sym in quotes:
+                seen_pool_count += 1
+                if _is_non_common_listing_base(_base_symbol(sym), raw_names_get(sym, "")):
+                    non_common_drop.add(sym)
+    dropped_non_common = sorted(non_common_drop)
 
     def _keep_rank(sym: str) -> tuple[int, int, int, float, str]:
         # Lower = kept. Prefer a curated/protected member, then a LIVE listing over a
@@ -584,181 +560,256 @@ def screen_peers(
             sym,
         )
 
+    tol = PEER_ISSUER_MCAP_RATIO_TOL
     dup_drop: set[str] = set()
-    # A candidate that IS the target under another listing is a self-comp — drop it.
     remaining: list[str] = []
-    for sym in band_ok:
-        if _same_issuer(
-            quotes[sym][0], _name_of(sym), _base_symbol(sym), target_mcap, target_name, target_base
-        ):
-            dup_drop.add(sym)
-        else:
-            remaining.append(sym)
-    # Group the rest by issuer identity; keep one primary listing per group.
-    issuer_groups: list[list[str]] = []
+    base_of: dict[str, str] = {}
+    cand_names_get = cand_names.get
+
+    # Filter band-eligible candidates and exclude target self-comps in one pass.
+    for sym, tier_idx in first_tier.items():
+        q = quotes.get(sym)
+        if q is None:
+            continue
+        mcap = q[0]
+        min_mcap = min_mcap_sector if tier_idx >= 3 else min_mcap_high
+        if mcap <= 0 or not (min_mcap <= mcap <= max_mcap):
+            continue
+        base = _base_symbol(sym)
+        base_of[sym] = base
+        if max(mcap, target_mcap) / min(mcap, target_mcap) <= tol:
+            nm = cand_names_get(sym, "")
+            if (nm == target_name) if (nm and target_name) else (base == target_base):
+                dup_drop.add(sym)
+                continue
+        remaining.append(sym)
+
+    # Hash-indexed O(N) issuer grouping preserving exact representative-first
+    # insertion-order equivalence of _same_issuer():
+    #   - Every newly created group gets a monotonically increasing group_id.
+    #   - Named groups (rep has non-empty norm_name) are indexed in
+    #     named_groups[norm_name] in ascending group_id order.
+    #   - Unnamed groups (rep has empty norm_name) are indexed in
+    #     unnamed_groups[base] in ascending group_id order.
+    #   - All groups (named + unnamed) are indexed in groups_by_base[base] in
+    #     ascending group_id order.
+    # For an incoming named candidate, both named_groups[nm] and
+    # unnamed_groups[base] are checked and the compatible match with the smaller
+    # group_id wins — matching the earliest-created group in insertion order.
+    named_groups: dict[str, list[tuple[int, float, list[str]]]] = {}
+    unnamed_groups: dict[str, list[tuple[int, float, list[str]]]] = {}
+    groups_by_base: dict[str, list[tuple[int, float, list[str]]]] = {}
+    multi_member_groups: list[list[str]] = []
+    next_group_id = 0
+
     for sym in remaining:
-        for group in issuer_groups:
-            rep = group[0]
-            if _same_issuer(
-                quotes[sym][0],
-                _name_of(sym),
-                _base_symbol(sym),
-                quotes[rep][0],
-                _name_of(rep),
-                _base_symbol(rep),
+        mcap = quotes[sym][0]
+        nm = cand_names_get(sym, "")
+        base = base_of[sym]
+        matched_group: list[str] | None = None
+
+        if nm:
+            named_gid: int | None = None
+            named_grp: list[str] | None = None
+            nbuckets = named_groups.get(nm)
+            if nbuckets is not None:
+                for gid, rep_mcap, grp in nbuckets:
+                    lo, hi = (mcap, rep_mcap) if mcap <= rep_mcap else (rep_mcap, mcap)
+                    if hi / lo <= tol:
+                        named_gid = gid
+                        named_grp = grp
+                        break
+
+            unnamed_gid: int | None = None
+            unnamed_grp: list[str] | None = None
+            ubuckets = unnamed_groups.get(base)
+            if ubuckets is not None:
+                for gid, rep_mcap, grp in ubuckets:
+                    lo, hi = (mcap, rep_mcap) if mcap <= rep_mcap else (rep_mcap, mcap)
+                    if hi / lo <= tol:
+                        unnamed_gid = gid
+                        unnamed_grp = grp
+                        break
+
+            if (
+                named_gid is not None
+                and named_grp is not None
+                and (unnamed_gid is None or named_gid < unnamed_gid)
             ):
-                group.append(sym)
-                break
+                named_grp.append(sym)
+                matched_group = named_grp
+            elif unnamed_grp is not None:
+                unnamed_grp.append(sym)
+                matched_group = unnamed_grp
+            else:
+                grp = [sym]
+                named_groups.setdefault(nm, []).append((next_group_id, mcap, grp))
+                groups_by_base.setdefault(base, []).append((next_group_id, mcap, grp))
+                next_group_id += 1
+
+            if matched_group is not None and len(matched_group) == 2:
+                multi_member_groups.append(matched_group)
         else:
-            issuer_groups.append([sym])
-    for group in issuer_groups:
-        if len(group) > 1:
-            primary = min(group, key=_keep_rank)
-            dup_drop.update(s for s in group if s != primary)
+            bbuckets = groups_by_base.get(base)
+            if bbuckets is not None:
+                for _gid, rep_mcap, grp in bbuckets:
+                    lo, hi = (mcap, rep_mcap) if mcap <= rep_mcap else (rep_mcap, mcap)
+                    if hi / lo <= tol:
+                        grp.append(sym)
+                        matched_group = grp
+                        break
+            if matched_group is None:
+                grp = [sym]
+                unnamed_groups.setdefault(base, []).append((next_group_id, mcap, grp))
+                groups_by_base.setdefault(base, []).append((next_group_id, mcap, grp))
+                next_group_id += 1
+            elif len(matched_group) == 2:
+                multi_member_groups.append(matched_group)
+
+    for group in multi_member_groups:
+        primary = min(group, key=_keep_rank)
+        dup_drop.update(s for s in group if s != primary)
     dropped_duplicate = sorted(dup_drop)
 
+    # Single-pass eligibility, value-chain role, log-size distance, and
+    # near/far partitioning — avoids re-scanning tiers, re-running
+    # semiconductor_role(), re-computing math.log(), and re-checking _eligible().
     dropped_nm: list[str] = []
     dropped_role: list[str] = []
     dropped_delisted: list[str] = []
     protected_inactive: list[str] = []  # curated members the provider flags inactive
-    eligible: list[tuple[str, int, float]] = []  # (sym, first-seen tier, pe)
-    seen_pool: set[str] = set()
-    for tier_idx, tier_syms in enumerate(tiers, start=1):
-        for sym in tier_syms:
-            if sym == target or sym in seen_pool or sym not in quotes:
+    high_affinity_count = 0
+    # Pre-keyed sort tuples: (prot_rank, log_dist, sym, pe) / (prot_rank, log_dist, sym, tier, pe)
+    tier1_near: list[tuple[int, float, str, float]] = []
+    tier2_near: list[tuple[int, float, str, float]] = []
+    tier3_eligible: list[tuple[int, float, str, float]] = []
+    far_origin: dict[str, int] = {}
+    far_entries: list[tuple[int, float, str, int, float]] = []
+
+    profiles_get = profiles.get
+    for sym, tier_idx in first_tier.items():
+        q = quotes.get(sym)
+        if q is None:
+            continue
+        mcap, pe = q
+        min_mcap = min_mcap_sector if tier_idx >= 3 else min_mcap_high
+        if mcap <= 0 or not (min_mcap <= mcap <= max_mcap):
+            continue
+        if sym in dup_drop:
+            # Redundant listing of an issuer kept elsewhere in the set (or the
+            # target itself under another ticker) — already in dropped_duplicate.
+            continue
+        if sym in non_common_drop:
+            # Preferred / warrant / non-common listing — already in
+            # dropped_non_common; not a common-equity trading comp.
+            continue
+        is_prot = sym in protected
+        if active.get(sym) is False:
+            if is_prot:
+                protected_inactive.append(sym)
+            else:
+                dropped_delisted.append(sym)
                 continue
-            seen_pool.add(sym)
-            mcap, pe = quotes[sym]
-            if not in_band(mcap, tier_idx):
-                continue
-            if sym in dup_drop:
-                # Redundant listing of an issuer kept elsewhere in the set (or the
-                # target itself under another ticker) — already in dropped_duplicate.
-                # (A dead listing of an issuer whose live listing is kept lands HERE,
-                # not in dropped_delisted: the same-issuer dedup already resolved the
-                # pair to the live one via _keep_rank's liveness key.)
-                continue
-            if sym in non_common_drop:
-                # Preferred / warrant / non-common listing — already in
-                # dropped_non_common; not a common-equity trading comp.
-                continue
-            if active.get(sym) is False:
-                # Delisted (VMware VMW) or renamed-ticker (old Block SQ) — the provider
-                # flags it isActivelyTrading=False; it is frozen at a stale price / cap,
-                # not a live trading comp. A curated/protected cohort member is KEPT
-                # regardless (the curation override must beat every downstream gate — the
-                # 2026-06-14 MU lesson) and the override is disclosed in the rationale.
-                # UNKNOWN (absent) is not False, so it passes untouched.
-                if sym in protected:
-                    protected_inactive.append(sym)
-                else:
-                    dropped_delisted.append(sym)
-                    continue
-            if not role_ok(sym):
+        if not is_prot and target_role is not None:
+            candidate_role = semiconductor_role(profiles_get(sym))
+            if candidate_role is None:
                 dropped_role.append(sym)
                 continue
-            if not meaningful(pe):
-                dropped_nm.append(sym)
+            if target_role == "design":
+                if candidate_role not in ("design", "semiconductor_other"):
+                    dropped_role.append(sym)
+                    continue
+            elif target_role in ("foundry", "equipment"):
+                if candidate_role != target_role:
+                    dropped_role.append(sym)
+                    continue
+            elif candidate_role in ("foundry", "equipment"):
+                dropped_role.append(sym)
                 continue
-            assert pe is not None  # narrowed by meaningful()
-            eligible.append((sym, tier_idx, pe))
+        if pe is None or pe <= 0.0:
+            dropped_nm.append(sym)
+            continue
+
+        prot_rank = 0 if is_prot else 1
+        log_dist = abs(math.log(mcap / target_mcap))
+        if tier_idx <= 2:
+            high_affinity_count += 1
+            is_near = (
+                True
+                if is_prot
+                else (max(mcap, target_mcap) / min(mcap, target_mcap) <= size_gap_demote)
+            )
+            if is_near:
+                if tier_idx == 1:
+                    tier1_near.append((prot_rank, log_dist, sym, pe))
+                else:
+                    tier2_near.append((prot_rank, log_dist, sym, pe))
+            else:
+                far_origin[sym] = tier_idx
+                far_entries.append((prot_rank, log_dist, sym, tier_idx, pe))
+        else:
+            tier3_eligible.append((prot_rank, log_dist, sym, pe))
 
     # The cross-industry sector tier (3) is breadth fill of last resort: skip it
     # entirely when the high-affinity tiers (1+2) already field a viable set.
-    high_affinity_count = sum(1 for _, t, _ in eligible if t <= 2)
     use_sector = high_affinity_count < min_affinity_for_sector
-    eligible_pool_pes = [pe for _, t, pe in eligible if use_sector or t <= 2]
+    eligible_pool_pes = [pe for _, _, _, pe in tier1_near]
+    eligible_pool_pes.extend(pe for _, _, _, pe in tier2_near)
+    eligible_pool_pes.extend(pe for _, _, _, _, pe in far_entries)
+    if use_sector:
+        eligible_pool_pes.extend(pe for _, _, _, pe in tier3_eligible)
 
     chosen: list[str] = []
     tier_of: dict[str, int] = {}
     trace_picks: list[str] = []
-    seen: set[str] = set()
+    chosen_pes: list[float] = []
 
-    def _eligible(s: str, tier_idx: int) -> bool:
-        return (
-            s != target
-            and s not in seen
-            and s not in dup_drop
-            and s not in non_common_drop
-            # Delisted / renamed listing (isActivelyTrading=False) is not a live comp —
-            # mirror the eligibility gate. Protected/curated members override (kept).
-            and not (active.get(s) is False and s not in protected)
-            and s in quotes
-            and in_band(quotes[s][0], tier_idx)
-            and role_ok(s)
-            and meaningful(quotes[s][1])
-        )
-
-    def _near(s: str) -> bool:
-        # Within the size-gap band → keeps its tier priority. A protected/curated
-        # member is NEVER demoted: WDC/STX sit >5x from MU and are exactly the
-        # members the curation exists to keep (2026-06-14 lesson — curation must
-        # beat every downstream gate, and demotion is a downstream gate).
-        if s in protected:
-            return True
-        mcap = quotes[s][0]
-        return max(mcap, target_mcap) / min(mcap, target_mcap) <= size_gap_demote
-
-    def _fill(
-        ranked: list[tuple[int, float, str]], origin: dict[str, int] | int, far: bool
-    ) -> None:
-        for _protected_rank, dist, sym in ranked:
+    # Near high-affinity tiers first, exact tier order — sorting each bucket
+    # lazily only when slots remain to fill.
+    if tier1_near:
+        tier1_near.sort()
+        for _prot_rank, dist, sym, pe in tier1_near:
             if len(chosen) >= top_n:
-                return
-            t = origin[sym] if isinstance(origin, dict) else origin
+                break
             chosen.append(sym)
-            seen.add(sym)
-            tier_of[sym] = t
-            trace_picks.append(f"{sym}(T{t}{'→far' if far else ''}, {math.exp(dist):.2g}x size)")
+            tier_of[sym] = 1
+            chosen_pes.append(pe)
+            trace_picks.append(f"{sym}(T1, {math.exp(dist):.2g}x size)")
 
-    # Sort key pins the curated cohort to the FRONT of its group (0 < 1) so a
-    # human-verified true comp can't be evicted from the top-N by a giant
-    # logic-semi winning the size-proximity race; within each group, size
-    # proximity then ties broken alphabetically (sym) keep determinism.
-    def _ranked(
-        syms: Iterable[str], tier_idx: int, *, near: bool | None
-    ) -> list[tuple[int, float, str]]:
-        # ``near=True`` keeps only candidates inside the size-gap band (the near
-        # high-affinity stages); ``near=None`` applies no gap filter at all (the
-        # sector tier — its own strict band already caps at 20x and the demotion
-        # rule deliberately does not touch it).
-        return sorted(
-            (0 if s in protected else 1, abs(math.log(quotes[s][0] / target_mcap)), s)
-            for s in syms
-            if _eligible(s, tier_idx) and (near is None or _near(s) == near)
-        )
+    if len(chosen) < top_n and tier2_near:
+        tier2_near.sort()
+        for _prot_rank, dist, sym, pe in tier2_near:
+            if len(chosen) >= top_n:
+                break
+            chosen.append(sym)
+            tier_of[sym] = 2
+            chosen_pes.append(pe)
+            trace_picks.append(f"{sym}(T2, {math.exp(dist):.2g}x size)")
 
-    # Demoted far pool: high-affinity (Tier 1 + Tier 2) candidates beyond the size
-    # gap, keyed by first-seen tier (a sym listed in both keeps the T1 label).
-    # Drained AFTER both near tiers, ranked GLOBALLY by size proximity — past the
-    # gap, tier labels are weak affinity proxies and a cross-recommended 7x name
-    # should beat a same-industry 30x one (and vice versa).
-    far_origin: dict[str, int] = {}
-    for tier_idx, tier_syms in enumerate(tiers[:2], start=1):
-        for s in sorted(set(tier_syms)):
-            if s not in far_origin and _eligible(s, tier_idx) and not _near(s):
-                far_origin[s] = tier_idx
+    # Demoted far pool: drained AFTER both near tiers, ranked GLOBALLY by size
+    # proximity across Tier 1 + Tier 2.
+    if len(chosen) < top_n and far_entries:
+        far_entries.sort()
+        for _prot_rank, dist, sym, origin_tier, pe in far_entries:
+            if len(chosen) >= top_n:
+                break
+            chosen.append(sym)
+            tier_of[sym] = origin_tier
+            chosen_pes.append(pe)
+            trace_picks.append(f"{sym}(T{origin_tier}→far, {math.exp(dist):.2g}x size)")
 
-    # Near high-affinity tiers first, exact tier order — unchanged behaviour for a
-    # size-adjacent tier (the small/mid-cap common case, and every protected member).
-    for tier_idx, tier_syms in enumerate(tiers[:2], start=1):
-        if len(chosen) >= top_n:
-            break
-        _fill(_ranked(sorted(set(tier_syms)), tier_idx, near=True), tier_idx, far=False)
-    if len(chosen) < top_n and far_origin:
-        far_ranked = sorted(
-            (0 if s in protected else 1, abs(math.log(quotes[s][0] / target_mcap)), s)
-            for s, t in far_origin.items()
-            if _eligible(s, t)
-        )
-        _fill(far_ranked, far_origin, far=True)
-    # Sector breadth fill of last resort — untouched by the demotion rule (its own
-    # strict band already excludes anything beyond 20x).
-    if len(chosen) < top_n and use_sector:
-        _fill(_ranked(sorted(set(tiers[2])), 3, near=None), 3, far=False)
+    # Sector breadth fill of last resort — untouched by the demotion rule.
+    if len(chosen) < top_n and use_sector and tier3_eligible:
+        tier3_eligible.sort()
+        for _prot_rank, dist, sym, pe in tier3_eligible:
+            if len(chosen) >= top_n:
+                break
+            chosen.append(sym)
+            tier_of[sym] = 3
+            chosen_pes.append(pe)
+            trace_picks.append(f"{sym}(T3, {math.exp(dist):.2g}x size)")
 
-    selected_pes = [quotes[s][1] for s in chosen]
-    selected_median = _median([p for p in selected_pes if p is not None])
+    selected_median = _median(chosen_pes)
     pool_median = _median(eligible_pool_pes)
 
     sector_note = (
@@ -780,7 +831,7 @@ def screen_peers(
             f"size past that gap)"
         )
     rationale = (
-        f"Deterministic screen: candidate pool {len(seen_pool)} firms -> high-affinity market-cap band "
+        f"Deterministic screen: candidate pool {seen_pool_count} firms -> high-affinity market-cap band "
         f"[{1 / high_affinity_floor_band:.3g}x, {mcap_band:.0f}x] (genuine same-industry / mutual-rec "
         f"comparables are not dropped for being smaller) + consistent value-chain role + positive P/E "
         f"(membership gate pe>0; high-multiple peers are kept in the set, their distorted multiple marked "
